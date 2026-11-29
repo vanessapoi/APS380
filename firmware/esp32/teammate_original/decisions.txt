@@ -1,0 +1,67 @@
+# Firmware decisions (Oct 27 – Nov 13, 2026)
+
+The real test setup takes priority over the earlier programming-guide draft.
+
+## Hardware as built
+- INA3221: a new breakout board was fitted on Nov 13 (shunt value to be confirmed; firmware assumes 0.1 ohm "R100" on all 3 channels). With 0.1 ohm shunts, the max measurable current is about +/-1.64 A per channel.
+- The INA3221 has no internal IN- to GND connection (TI datasheet: high-side monitor, bus voltage measured at IN- with respect to ground).
+  - Nov 13 test: currents read correctly but every bus voltage read ~0 V, so the rig is currently wired LOW-side. Current sensing and the alert pins work this way, but the cell voltage can't be measured.
+  - Recommendation: wire HIGH-side (supply + -> IN+ -> shunt -> IN- -> load -> supply -), with supply - tied to ESP32/INA GND, to get voltage as well. Needs team agreement for the real cell / e-load / PSU setup.
+- Test rig: a regulator (from the 12 V jack) stands in for the cell. Nov 13 readings put its output at ~4.2-4.3 V.
+  - Channel order as wired: CH1 = 22 ohm, CH2 = 10 ohm, CH3 = 68 ohm (RIG_LOAD_OHMS = {22, 10, 68}). With that order all three channels agree on the supply voltage.
+  - The resistors get extremely hot: ~0.8 W (22 ohm) and ~1.7 W (10 ohm) on 1/4 W parts. Keep powered tests to a few seconds. Fix: 220 / 470 / 1k ohm (cool, ~19 / 9 / 4 mA) or 5 W power resistors.
+- MAX31865 (Adafruit board, RREF 430) in 2-wire mode. The probe reads 46-48 ohm at room temperature on two different MAX31865 modules with no fault bits, so it does not follow the standard PT100 table (which would give ~108 ohm).
+
+## Upload troubleshooting notes
+- Upload Speed must be 115200 (Tools > Upload Speed). The default 921600 drops the connection on this board/cable.
+- "Unable to verify flash chip connection" = something is touching the flash pins (SD0-SD3, CMD, CLK = GPIO 6-11) or GPIO 12. Check breadboard placement; unplug the 12 V rig while uploading.
+
+## INA3221 firmware checked against the TI datasheet (SBOS576C)
+- Register addresses 00h-0Fh, FEh (5449h) and FFh (3220h): match.
+- Config 7527h = CH1-3 on, 16 averages, 1.1 ms bus + shunt conversion, continuous shunt+bus: matches field definitions.
+- Shunt: 40 uV/LSB, bits 14-3, twos complement, full scale 163.8 mV. Bus: 8 mV/LSB, same format. Firmware scaling matches.
+- Critical limit (each conversion) / warning limit (averaged value) registers 07h-0Ch, bits 15-3, 40 uV/LSB: match.
+- Mask/Enable reads 0003h at rest = TCF (default high) + CVRF (conversion ready). Normal.
+- Caveat: the hardware limits are signed, so the INA's CRITICAL/WARNING pins only trip for POSITIVE current (into IN+). Negative current is still caught by the firmware's own checks (absolute value), but not by the pins. Wire each channel so normal current reads positive. The Cell channel will see both directions (charge/discharge), so its pins only cover one direction.
+
+## RTD calibration
+- Temperature is computed with a straight line through two measured points (RTD_USE_CALIBRATION = true).
+- Point 1: 47.0 ohm = 22 C (room). Update CAL_T1_C to the actual thermostat reading.
+- Point 2: NOT MEASURED YET. Until it is, the PT100 slope of 0.385 ohm/C is assumed, so room temperature reads right but the 45 / 60 C alarms are not trustworthy. Measure rtd_ohm in ice water (0 C) and set CAL_R2_OHM.
+- Unplugged probe reads 0 ohm (-100 C) and correctly latches RTD_SENSOR_FAULT.
+- Open question: what sensor the probe actually is (check its label / part number).
+
+## Pin map
+| Function | GPIO |
+|---|---|
+| I2C SDA / SCL | 21 / 22 |
+| INA CRITICAL / WARNING / TC | 4 / 16 / 17 |
+| INA PV | unconnected or GPIO 34 (input-only, not read by firmware). Never GPIO 18 (SPI clock) |
+| MAX31865 CLK / SDO / SDI / CS | 18 / 19 / 23 / 5 |
+| Red alarm LED (330 ohm to GND) | 25 |
+| Onboard LED (blue) | 2 |
+
+## Alarm policy
+- Nothing can be switched off yet, so a shutdown means a latched alarm: solid LED plus a CRIT event.
+- CRIT alarms stay on until RESET is sent over serial (Serial Monitor line ending "New Line"); they come back if the cause is still present. WARN alarms blink the LED and clear by themselves.
+- Bad or untrustworthy temperature readings are treated as CRIT.
+- Every condition needs 3 consecutive samples (0.5 s each) before it triggers, except the INA CRITICAL/WARNING pins, which are caught by interrupt and act immediately.
+
+| Condition | Level | Limit |
+|---|---|---|
+| Temperature high | WARN | > 45 C (clears < 43 C) |
+| Temperature over limit | CRIT | >= 60 C |
+| RTD fault / implausible / too fast | CRIT | fault bits, outside 0..100 C (indoor bench), > 5 C/s |
+| Channel current high | WARN | > 1.2 A (clears < 1.1 A) |
+| Channel overcurrent | CRIT | >= 1.5 A |
+| Shunt saturated | CRIT | +/-163.8 mV |
+| INA not responding / CRITICAL pin | CRIT | |
+| Rig resistor over 0.25 W | WARN | test rig only |
+
+The plausibility range was narrowed from -40..150 C to 0..100 C: a broken sensor reading a believable low value would otherwise hide real overheating. Widen it if the bench is ever used somewhere cold.
+
+## PC communication and simulation
+- USB serial at 115200 baud, CSV lines: INFO, HDR, DATA, EVENT. Full spec in `SERIAL_PROTOCOL.md`.
+- Commands: RESET, STATUS, HDR, and SIM commands.
+- Simulation mode (added Nov 13): `SIM ON` replaces sensor readings with fake 3-channel V/I and temperature, and runs a 180 s scenario that triggers every alarm. The data goes through the same alarm logic and CSV output, marked `src=SIM`. Lets the PC software be built and tested without the hot rig.
+- pc_logger.py saves data and events to separate CSV files and can send any command.
