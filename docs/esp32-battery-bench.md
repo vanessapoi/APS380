@@ -64,13 +64,14 @@ Legend:
 | Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
 | TORCS telemetry report in feedback runs | Fixed (unit tests + offline replay) | `live_profile.csv` now uses every key seen in any row (first-row order kept, new keys appended, missing cells empty). Runs 2026-11-25 14:50 and 15:33 had been truncated (307 and 27,440 rows missing, no `timing_report.md`/`live_profile.png`); regenerating from their complete `received.jsonl` restores all rows. Their saved files in `.local/` were not rewritten |
 | `SOC_FINAL` at shutdown and `--continue-from` (run-to-run SOC continuity) | Completed (unit tests + mock multi-run chains) | Full-precision final CC-SOC, carried with provenance; refuses missing/damaged/incompatible/out-of-order/skipped runs. Not yet used on hardware; see "Run-to-run SOC continuity" |
+| Live data layer for a dashboard (`bench_live.py`) | Completed (mock log producer + chunked replay of the 2026-11-25 logs) | Follows the three run logs read-only from a separate process; not yet used beside a live hardware run. See "Live data layer" |
 | Offline run analysis (`analyze_bench_run.py`) | Completed (unit tests + offline run on the 2026-11-25 logs) | CSV, `summary.json`, `report.md` and PNG per run; every metric labelled measured / commanded / simulated / computed / estimate / not available |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
 
 ### Mock vs hardware evidence
 
 - **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  116 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  129 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -400,6 +401,54 @@ Each `summary.json` adds:
 | 14:50: the limiter was in `FAULT_STALE` for 20 % of RUNNING samples, so propulsion was 0 until reset. This was not caused by SOP | commanded |
 | 15:13: SOP request fell to 0.996 below ~32.5 % CC-SOC | estimate |
 | Each feedback run restarted from the same declared 38.6 % (3.70 V) although the cell had been discharged. The 15:33 run started 7.6 %p above the previous run's final CC-SOC. Absolute SOC values are therefore not comparable across runs. Continuity classes: 14:50 `START`, after three runs without CC used the cell (−76 mAh in total); 15:03, 15:13 and 15:33 `REDECLARED` | computed |
+
+## Live data layer
+
+`bench/battery/bench_live.py` is the data source for the planned two-page dashboard. It runs as
+a separate process and only reads the files the bench already flushes line by line:
+- `esp32/raw.log`;
+- `control.jsonl`;
+- `telemetry/received.jsonl`.
+
+It never opens a serial port, an instrument or a UDP socket, and never writes to the run folder.
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_live.py              # newest run, one status line per 0.5 s
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_live.py --run <run folder> --once   # JSON snapshot
+```
+
+**Reading:**
+- **Bounded reads:** each poll opens each file, reads at most 2 MB of new bytes, and closes it
+  again. A slow reader cannot block the bench.
+- **Incomplete lines:** a line is parsed only once its newline has arrived.
+- **File restarts:** a truncated or replaced file is read again from the start.
+- **Run changes:** with `--root`, the layer switches to a newer run folder when one appears.
+- **Long runs:** on the first attach to a long run, only the last 4 MB of each file are read.
+
+**Memory:** bounded buffers.
+- 10 min of ESP32 samples, bench cycles and commands.
+- 2 min of TORCS samples (selected fields only).
+- 500 events.
+- On the largest 2026-11-25 run (160 MB of telemetry) the layer held about 34 MB.
+
+**Snapshot (`BenchLive.snapshot()`):** groups `cell`, `channels`, `currents`, `soc`, `sop`,
+`propulsion`, `vehicle`, `bench`, `derived`, `readback`, `health`.
+- **Each value** comes with its unit, kind, source, timestamp, age and stale flag.
+  - Kind is one of: `measured`, `mock`, `commanded`, `simulated`, `computed`, `estimate`,
+    `not_available`.
+  - Source is the ESP32 `raw.log`, the bench log, the TORCS telemetry or derived.
+- **Not recorded values stay `NOT AVAILABLE`:** temperature (RTD disabled), BK8500 and PSU
+  readback, and gear. Nothing is filled in for them.
+- **Alignment:** requested/applied/measured current and the tracking error use the latest command
+  "as of" the latest bench cycle, as in the offline analysis.
+- **`propulsion.limited_by`:** separates SOP limiting from the limiter state (`FAULT_STALE` /
+  `WAITING`).
+- **Histories:** `BenchLive.history(series, window_s)` returns bounded time series for plots.
+
+**Limits:**
+- Ages use the bench PC's `perf_counter`, so the reader must run on the bench PC.
+- The layer was checked by replaying every 2026-11-25 run in chunks: no parse errors, and final
+  values equal to the source. It has not yet followed a live hardware run.
 
 ## Run-to-run SOC continuity
 
