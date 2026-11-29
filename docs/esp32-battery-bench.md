@@ -64,6 +64,8 @@ Legend:
 | Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
 | TORCS telemetry report in feedback runs | Fixed (unit tests + offline replay) | `live_profile.csv` now uses every key seen in any row (first-row order kept, new keys appended, missing cells empty). Runs 2026-11-25 14:50 and 15:33 had been truncated (307 and 27,440 rows missing, no `timing_report.md`/`live_profile.png`); regenerating from their complete `received.jsonl` restores all rows. Their saved files in `.local/` were not rewritten |
 | `SOC_FINAL` at shutdown and `--continue-from` (run-to-run SOC continuity) | Completed (unit tests + mock multi-run chains) | Full-precision final CC-SOC, carried with provenance; refuses missing/damaged/incompatible/out-of-order/skipped runs. Not yet used on hardware; see "Run-to-run SOC continuity" |
+| Math / Validation page (`bench_dashboard.py` page 2, `bench_validation.py`) | Completed (metric parity with the offline analysis on synthetic runs and all 2026-11-25 logs, Tk tests) | Live tracking, sensing/KCL, SOC/SOP and power-scaling metrics; optional second window. Not yet used beside a live hardware run. See "Dashboard" |
+| Main Battery Dashboard (`bench_dashboard.py`, GUI page 1) | Completed (display-model tests, hidden-window Tk tests, 2026-11-25 replay) | Read-only Tk window beside the bench; not yet used beside a live hardware run. See "Dashboard" |
 | Live data layer for a dashboard (`bench_live.py`) | Completed (mock log producer + chunked replay of the 2026-11-25 logs) | Follows the three run logs read-only from a separate process; not yet used beside a live hardware run. See "Live data layer" |
 | Offline run analysis (`analyze_bench_run.py`) | Completed (unit tests + offline run on the 2026-11-25 logs) | CSV, `summary.json`, `report.md` and PNG per run; every metric labelled measured / commanded / simulated / computed / estimate / not available |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
@@ -71,7 +73,7 @@ Legend:
 ### Mock vs hardware evidence
 
 - **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  129 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  154 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -449,6 +451,142 @@ It never opens a serial port, an instrument or a UDP socket, and never writes to
 - Ages use the bench PC's `perf_counter`, so the reader must run on the bench PC.
 - The layer was checked by replaying every 2026-11-25 run in chunks: no parse errors, and final
   values equal to the source. It has not yet followed a live hardware run.
+
+## Dashboard (page 1: Main Battery Dashboard, page 2: Math / Validation)
+
+`bench/battery/bench_dashboard.py` is a read-only Tk window that runs as its own process beside
+the bench. It reads the run logs through the live data layer.
+- It sends nothing to the bench, the instruments or TORCS.
+- Closing it, or a crash in it, does not affect the bench.
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py                       # newest run under .local/battery-bench
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --run <run folder>
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --geometry 1920x1080+1920+0   # second monitor
+```
+
+Options:
+- `--refresh-ms`: display refresh, 150 ms by default (100–1000).
+- `--plot-ms`: plot redraw, 500 ms by default.
+- `--window-s`: plot window, 120 s by default.
+
+The logs are polled on a background thread every 100 ms.
+
+**Layout (1600×900 or larger):**
+- **Header:** run name, device, demand and gain, feedback setting, and the data status chip:
+  - `LIVE`: bench data is current.
+  - `STALE`: no new data, or timestamps from another clock.
+  - `ENDED`: `SOC_FINAL` or the ESP32 summary was written.
+  - `WAITING`: no data yet.
+- **Large numbers:**
+  - Battery SOC (Coulomb counting, with its start value and method).
+  - Available propulsion, applied, with the SOP request below it.
+  - Cell voltage and cell current (+ = charge).
+- **Status chips**, kept apart:
+  - **BENCH:** state, faults, `SAFE_HOLD` reason.
+  - **ESP32:** OK/WARN/CRIT, active firmware alarms, fresh data.
+  - **TORCS LIMITER:** `ACTIVE` / `WAITING` / `FAULT_STALE` / `FAULT_INVALID`, with the recovery hint.
+  - **PROPULSION:**
+    - `FULL PROPULSION`.
+    - `LIMITED BY SOP` (amber): the SOP model asks for less than 100 %.
+    - `BLOCKED BY LIMITER (...)` (red): cut by a fault or communication state, not by the SOP.
+    - `NO FEEDBACK`.
+- **Values:** SOP maximum discharge, cell power, requested cell current, temperature (NOT
+  AVAILABLE while the RTD is disabled), speed, motor power, motor torque, accelerator / brake.
+  Each value shows its kind (MEASURED / MOCK / COMMANDED / SIMULATED / COMPUTED / ESTIMATE), its
+  source and its age.
+- **Plots:** cell current (measured and requested), cell voltage, SOC, and propulsion fraction
+  (requested by SOP and applied by TORCS), over the last 120 s.
+
+**Display rules:**
+- A value is drawn as a live measurement only while it is fresh.
+- A stale value is dimmed and labelled `STALE` with its age.
+- A value of an ended run is labelled `LAST VALUE`.
+- A value that is not recorded shows `NOT AVAILABLE` with the reason.
+- When the data is not live, the plots end at the last data time and are dimmed, so old data is
+  never drawn as current.
+- When a newer run appears, everything from the previous run is cleared at once and a banner
+  names the new run.
+
+**Structure:**
+- `MainPageModel` turns a snapshot into texts and status roles. It is plain Python and is tested
+  without a window.
+- `LiveSource` polls the logs on a thread.
+- `PAGES` lists the pages: Page 1 Main Battery Dashboard and Page 2 Math / Validation.
+
+### Page 2: Math / Validation
+
+An engineering page for the final tests. It shares the one log reader with Page 1.
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --page2-window --geometry2 1920x1080+1920+0
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --run <run folder> --from-start
+```
+
+**Options:**
+- **`--page2-window`:** shows Page 2 in its own window, e.g. on a second monitor. Closing that
+  window leaves the main window and the bench running.
+- **`--from-start`:** reads the run from its beginning, so the metrics cover the whole run.
+  Without it, only the last 4 MB of each log are read on attach.
+
+**Metric scope chip** (top of Page 2):
+- **`FULL RUN`:** the metrics cover the run from its first record.
+- **`FULL RUN (READING HISTORY)`:** the history is still being read, about 2 MB per log per poll,
+  and the metrics are incomplete until then.
+- **`PARTIAL RUN`:** the dashboard attached to a running bench without `--from-start`. Older data
+  was skipped and the metrics cover only the part read since then.
+
+The note below the panels repeats the scope ("since the start of the run" or "since the
+dashboard attached"). After a log restart or a run change, the new log is read from its first
+byte.
+
+**Panels:**
+
+| Panel | Content |
+|---|---|
+| Current tracking [mA] | N, MAE, RMSE, max, P95 and bias of measured − requested for all valid samples, steady request (held within 50 mA for 1 s) and transient samples. Also measured − applied and applied − requested. Estimated delay (shown only when the best lag is not at the 0/1 s search edge). Labelled a tracking error, not instrument accuracy |
+| Power scaling | Latest valid sample, one row per stage with the change it caused (see below). Plus gain check (median ratio vs configured gain), stage-clamp, e-load-saturation and slew-limited fractions |
+| Battery sensing / KCL | ESP32 CH1/CH2/CH3 and cell voltage (MEASURED, or MOCK in mock runs); KCL residual now and over the run (median, p95); CH1 vs the commanded setpoint (slope, offset; consistency only); pre-arm offsets. BK8500 and PSU readback are NOT AVAILABLE |
+| SOC / SOP validation | CC-SOC; last `OCV CHECK` (difference in %p and qualification, marked an independent estimate, not ground truth); SOP maximum discharge power and current; voltage and SOC-budget constraints; requested and applied propulsion; share of samples limited by SOP vs by the limiter state; limiter and propulsion chips as on Page 1 |
+
+**Power-scaling stages:**
+1. TORCS raw demand: simulated, aligned to the command time.
+2. × gain: commanded.
+3. Stage clamp: commanded.
+4. E-load saturation: computed from the logged e-load target.
+5. Slew limit: computed from the logged setpoint.
+6. Measured: ESP32 CH3.
+
+**Plots:**
+- Current chain: TORCS raw, × gain, clamped, setpoint, measured.
+- Tracking error (mA).
+- KCL residual (mA).
+- CC-SOC with `OCV CHECK` points.
+- SOP current limits.
+- Propulsion fraction.
+
+**How the metrics are computed:**
+- `bench_validation.ValidationAccumulator` is registered on the live reader with
+  `BenchLive.add_listener`. It receives every control record and TORCS sample once, in file order.
+- It keeps running sums and fixed-size histograms, so nothing is re-analysed per refresh and memory
+  does not grow with run length. A summary takes about 4 ms on the largest 2026-11-25 run.
+- The metrics are reset when the run changes or a log is restarted.
+
+**Definitions:** the same as the offline analysis (`analyze_bench_run.py`):
+- valid sample;
+- "as of" command alignment (0.2 s);
+- steady-request rule;
+- delay search (0–1 s, 10 ms);
+- KCL residual;
+- CH1 steady-setpoint rule and fit;
+- stage clamp, e-load saturation, gain check;
+- SOP-vs-limiter split.
+
+**Agreement with the offline analysis:** checked on every 2026-11-25 run.
+- **Exact:** sample counts, MAE, RMSE, maximum, bias, delay (best lag and RMSE), CH1 slope and
+  intercept, clamp, saturation and limit fractions.
+- **Within a quarter of a milliampere:** P95, medians and offsets, which use 0.5 mA histogram bins.
+- **Within 5×10⁻⁴:** the gain median.
 
 ## Run-to-run SOC continuity
 
