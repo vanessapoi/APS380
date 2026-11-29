@@ -1,0 +1,876 @@
+"""Supervised single-cell battery bench: ESP32 sensing + BK8500 e-load + fixed PSU.
+
+Topology (APS380 convention, positive cell current = charging):
+
+    I_cell = I_PSU - I_eload        ->   I_eload,target = I_PSU,measured - I_cell,target
+
+The PSU is set by hand to a fixed CC current (1 A) with its voltage limit at or
+below 4.2 V. Only the e-load setpoint is commanded. Cell, PSU and e-load currents
+and the cell voltage come from the ESP32 sensing board (bench/esp32).
+Envelope: PSU 1 A, e-load 0-6 A, cell +1 A (charge) to -5 A (discharge).
+
+Start sequence ("PSU first, cell last"):
+  1. Cell DISCONNECTED. PSU output ON, voltage set to the cell voltage (<= 4.18 V), 1 A.
+  2. ARM BATTERY: e-load ON slightly below the PSU current, so the PSU holds its
+     voltage and no current can reach a cell.
+  3. Operator connects the cell, then types CONNECTED: the e-load follows the
+     measured PSU current until the cell current is ~0, then RUNNING.
+Stop sequence: STOP (cell -> ~0 A) -> disconnect the cell -> DISCONNECTED
+(e-load off) -> switch the PSU off. Switching the PSU off first also ends safely.
+
+Safety model
+- Hardware mode needs explicit ports, confirmation flags and the typed phrase
+  "ARM BATTERY". Nothing arms automatically.
+- Every ESP32 sample is checked: freshness, HW source, firmware CRIT, cell voltage
+  window, charge/discharge limits, PSU current, and the KCL identity
+  I_cell = I_PSU - I_eload (which also catches a wrong sign convention).
+- Fault or STOP does NOT switch the e-load off: with the PSU still on, that would
+  push the full PSU current into the cell. Instead the e-load follows the measured
+  PSU current so the cell current goes to ~0 (SAFE_HOLD), and the operator is told
+  to switch the PSU off. Once the PSU current is gone, the e-load input is turned off.
+- This software is not a protection device. Keep a fuse in the cell path and a
+  person ready to switch the PSU off. The ESP32 firmware only raises alarms.
+
+Cell targets come from manual SET commands or, with --demand torcs, from live TORCS
+cell demand (optionally with --propulsion-feedback). Status: EXPERIMENTAL; see
+docs/esp32-battery-bench.md for tested scope and unresolved safety issues.
+"""
+import argparse
+import dataclasses
+import datetime as dt
+import json
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent / 'esp32'))
+sys.path.insert(0, str(HERE.parent / 'bk8500'))
+
+ARM_PHRASE = 'ARM BATTERY'
+
+# Absolute ceilings agreed for the bench plan; CLI stage limits may only be tighter.
+ABS_ELOAD_MAX_A = 6.0
+ABS_CHARGE_MAX_A = 1.0
+ABS_DISCHARGE_MAX_A = 5.0
+ABS_V_MIN = 2.8
+ABS_V_MAX = 4.2
+ABS_PSU_MAX_A = 1.1
+
+
+@dataclasses.dataclass(frozen=True)
+class BenchLimits:
+    psu_nominal_A: float = 1.0       # PSU CC setting, set by hand
+    psu_max_A: float = 1.1           # measured PSU above this -> fault
+    psu_on_min_A: float = 0.8        # PSU counted as "on" above this
+    psu_off_max_A: float = 0.05      # PSU counted as "off" below this
+    eload_max_A: float = 2.0         # stage e-load ceiling (<= 6 A)
+    charge_max_A: float = 0.5        # stage cell charge limit (<= 1 A)
+    discharge_max_A: float = 0.5     # stage cell discharge limit, magnitude (<= 5 A)
+    v_min: float = 3.0               # stage cell voltage window (within 2.8-4.2 V)
+    v_max: float = 4.18
+    current_tolerance_A: float = 0.05   # allowance above a limit before faulting (8 mA sensor LSB)
+    kcl_tolerance_A: float = 0.10
+    kcl_cycles: int = 5                 # consecutive samples (10 Hz ESP32: 0.5 s)
+    esp32_stale_s: float = 0.5          # 5 missed samples at 10 Hz
+    neutral_samples: int = 5            # samples at ~0 A before RUNNING
+    psu_off_samples: int = 5            # samples with the PSU off before the e-load turns off
+    disconnect_probe_samples: int = 5   # probe samples with no cell current to confirm a disconnect
+    slew_A_per_s: float = 0.5
+    startup_discharge_max_A: float = 1.1  # if the PSU sags while the cell is connected in STARTING
+    startup_timeout_s: float = 180.0      # time allowed to connect the cell after ARM
+    neutral_band_A: float = 0.05
+    pre_connect_fraction: float = 0.95    # e-load = fraction x PSU before the cell is connected
+
+    def validate(self):
+        for f in dataclasses.fields(self):
+            v = getattr(self, f.name)
+            if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f'{f.name} must be a finite nonnegative number')
+        checks = [
+            (self.eload_max_A <= ABS_ELOAD_MAX_A, f'eload_max_A must be <= {ABS_ELOAD_MAX_A}'),
+            (self.charge_max_A <= ABS_CHARGE_MAX_A, f'charge_max_A must be <= {ABS_CHARGE_MAX_A}'),
+            (self.discharge_max_A <= ABS_DISCHARGE_MAX_A, f'discharge_max_A must be <= {ABS_DISCHARGE_MAX_A}'),
+            (ABS_V_MIN <= self.v_min < self.v_max <= ABS_V_MAX, f'voltage window must lie within {ABS_V_MIN}-{ABS_V_MAX} V'),
+            (self.psu_max_A <= ABS_PSU_MAX_A, f'psu_max_A must be <= {ABS_PSU_MAX_A}'),
+            (self.psu_off_max_A < self.psu_on_min_A <= self.psu_nominal_A <= self.psu_max_A,
+             'need psu_off_max < psu_on_min <= psu_nominal <= psu_max'),
+            (self.psu_nominal_A <= self.eload_max_A, 'eload_max_A must cover the PSU current (neutral point)'),
+            (self.slew_A_per_s > 0 and self.esp32_stale_s > 0 and min(self.kcl_cycles, self.neutral_samples, self.psu_off_samples,
+                 self.disconnect_probe_samples) >= 1, 'timing values must be positive'),
+            (self.startup_discharge_max_A <= ABS_DISCHARGE_MAX_A, 'startup discharge exceeds absolute limit'),
+            (0.5 <= self.pre_connect_fraction < 1.0, 'pre_connect_fraction must be in [0.5, 1)'),
+        ]
+        for ok, message in checks:
+            if not ok:
+                raise ValueError(message)
+        return self
+
+
+@dataclasses.dataclass(frozen=True)
+class Sample:
+    host_s: float
+    t_ms: int
+    i_eload: float
+    i_psu: float
+    i_cell: float     # charging-positive
+    v_cell: float
+    state: str
+    src: str
+
+    @classmethod
+    def from_row(cls, row, cell_positive='charging'):
+        i3 = row.get('i3_A', math.nan)
+        return cls(host_s=row['host_s'], t_ms=row['t_ms'], i_eload=row.get('i1_A', math.nan),
+                   i_psu=row.get('i2_A', math.nan),
+                   i_cell=i3 if cell_positive == 'charging' else -i3,
+                   v_cell=row.get('vbus3_V', math.nan), state=row['state'], src=row['src'])
+
+
+def check_sample(sample, now_s, limits, phase):
+    """Return a list of fault codes for one ESP32 sample (empty list = OK)."""
+    faults = []
+    if now_s - sample.host_s > limits.esp32_stale_s:
+        faults.append('ESP32_STALE')
+    if sample.src != 'HW':
+        faults.append('ESP32_NOT_HW')
+    if sample.state == 'CRIT':
+        faults.append('ESP32_CRIT')
+    values = (sample.i_eload, sample.i_psu, sample.i_cell, sample.v_cell)
+    if any(not isinstance(v, (int, float)) or math.isnan(v) for v in values):
+        faults.append('ESP32_MISSING_VALUE')
+        return faults
+    if sample.v_cell < limits.v_min:
+        faults.append('CELL_UNDERVOLTAGE')
+    if sample.v_cell > limits.v_max:
+        faults.append('CELL_OVERVOLTAGE')
+    discharge_limit = limits.startup_discharge_max_A if phase == 'STARTING' else limits.discharge_max_A
+    if sample.i_cell > limits.charge_max_A + limits.current_tolerance_A:
+        faults.append('CELL_CHARGE_OVERCURRENT')
+    if sample.i_cell < -(discharge_limit + limits.current_tolerance_A):
+        faults.append('CELL_DISCHARGE_OVERCURRENT')
+    if sample.i_psu > limits.psu_max_A:
+        faults.append('PSU_OVERCURRENT')
+    if sample.i_eload < -limits.current_tolerance_A:
+        faults.append('ELOAD_NEGATIVE_CURRENT')
+    return faults
+
+
+def kcl_error(sample):
+    return sample.i_cell - (sample.i_psu - sample.i_eload)
+
+
+def eload_target(i_psu, cell_target, limits):
+    """E-load setpoint for a cell target; returns (setpoint, achievable cell target, saturated)."""
+    raw = i_psu - cell_target
+    setpoint = min(limits.eload_max_A, max(0.0, raw))
+    return setpoint, i_psu - setpoint, setpoint != raw
+
+
+def slew(previous, target, dt_s, rate):
+    step = rate * max(0.0, dt_s)
+    return previous + max(-step, min(step, target - previous))
+
+
+class BenchController:
+    """State machine: DISARMED -> STARTING -> RUNNING -> SAFE_HOLD -> OFF.
+
+    step() is called once per new ESP32 sample. All e-load I/O goes through `load`
+    (set_current / input). The controller never turns the e-load input off while
+    the PSU is measured on.
+    """
+
+    def __init__(self, load, limits, clock=time.perf_counter, log=print):
+        self.load, self.limits, self.clock, self.log = load, limits.validate(), clock, log
+        self.state = 'DISARMED'
+        self.fault = None
+        self.stop_reason = None
+        self.request_A = 0.0
+        self.setpoint_A = 0.0
+        self.last_step_s = None
+        self.started_s = None
+        self.kcl_bad = 0
+        self.neutral_ok = 0
+        self.psu_off_count = 0
+        self.last_sample = None
+        self.cell_connected = False
+        self.disconnect_probe = 0   # >0 while verifying an operator DISCONNECTED claim
+        self.events = []
+        # Fast command path (decoupled from the 2 Hz ESP32 safety path)
+        self.demand_fn = None       # callable -> requested cell A (charging-positive) or None
+        self.demand_hold = False    # operator NEUTRAL in TORCS mode
+        self.psu_meas = None        # latest measured PSU current, used for the e-load target
+        self.last_cmd_s = None
+        self.last_command = {}
+
+    # ---- operator requests ----
+    def arm(self):
+        if self.state != 'DISARMED':
+            return f'ARM ignored in {self.state}'
+        s = self.last_sample
+        if s is None or self.clock() - s.host_s > self.limits.esp32_stale_s:
+            return 'Rejected: no fresh ESP32 sample yet.'
+        if not (isinstance(s.v_cell, float) and self.limits.v_min <= s.v_cell <= self.limits.v_max):
+            return (f'Rejected: node voltage {s.v_cell} V is outside {self.limits.v_min}-{self.limits.v_max} V. '
+                    'Switch the PSU output ON (voltage set to the cell voltage, cell disconnected) first.')
+        self.setpoint_A = round(self.limits.pre_connect_fraction * self.limits.psu_nominal_A, 4)
+        if not (self._command(self.setpoint_A) and self._io(lambda: self.load.input(True), 'input ON')):
+            self._io(lambda: self.load.input(False), 'input OFF')
+            self.setpoint_A = 0.0
+            return 'Rejected: the e-load did not respond. Check COM10/the BK8500 and try ARM BATTERY again.'
+        self.state, self.started_s = 'STARTING', self.clock()
+        self.cell_connected, self.neutral_ok = False, 0
+        self._event('ARMED', setpoint_A=self.setpoint_A)
+        return (f'E-load ON at {self.setpoint_A:.3f} A, just below the {self.limits.psu_nominal_A} A PSU. '
+                'Now connect the cell, then type CONNECTED.')
+
+    def connected(self):
+        if self.state != 'STARTING':
+            return f'CONNECTED ignored in {self.state}'
+        self.cell_connected, self.neutral_ok = True, 0
+        self._event('CELL_CONNECTED')
+        return 'Balancing to cell ~0 A (e-load follows the measured PSU current) ...'
+
+    def disconnected(self):
+        if self.state != 'SAFE_HOLD':
+            return f'DISCONNECTED is accepted after STOP (now {self.state}).'
+        s = self.last_sample
+        if s is None or s.i_psu <= self.limits.psu_off_max_A:
+            return 'PSU looks off already; the e-load turns off by itself.'
+        # Probe: lower the e-load a little. A still-connected cell would start charging.
+        self.disconnect_probe = 1
+        self.setpoint_A = round(max(0.0, s.i_psu - 2 * self.limits.neutral_band_A - 0.05), 4)
+        self._command(self.setpoint_A)
+        self._event('DISCONNECT_PROBE', setpoint_A=self.setpoint_A)
+        return 'Checking that the cell is really disconnected (e-load lowered slightly) ...'
+
+    def set_cell(self, amps):
+        if not math.isfinite(amps):
+            return 'Rejected: not a number'
+        if self.state != 'RUNNING':
+            return f'Rejected: SET is only accepted in RUNNING (now {self.state})'
+        if self.demand_fn is not None:
+            return 'Rejected: TORCS sets the cell target in this mode (NEUTRAL toggles a 0 A hold).'
+        if amps > self.limits.charge_max_A or amps < -self.limits.discharge_max_A:
+            return (f'Rejected: {amps:+.3f} A is outside the stage limits '
+                    f'[-{self.limits.discharge_max_A}, +{self.limits.charge_max_A}] A')
+        self.request_A = amps
+        self._event('REQUEST', cell_A=amps)
+        return f'Cell target {amps:+.3f} A (+ = charging)'
+
+    def stop(self, reason='operator_stop'):
+        if self.state in ('STARTING', 'RUNNING'):
+            self._enter_safe_hold(None, reason)
+            return ('Going to cell ~0 A (e-load follows the PSU). Then disconnect the cell and type '
+                    'DISCONNECTED, or switch the PSU output OFF.')
+        if self.state == 'DISARMED':
+            return 'Already disarmed (e-load input off).'
+        return f'Already {self.state}.'
+
+    # ---- control step ----
+    def step(self, sample):
+        now = self.clock()
+        dt_s = 0.0 if self.last_step_s is None else now - self.last_step_s
+        self.last_step_s, self.last_sample = now, sample
+        faults = check_sample(sample, now, self.limits, self.state)
+        valid = 'ESP32_MISSING_VALUE' not in faults and 'ESP32_STALE' not in faults
+        if valid:
+            self.kcl_bad = self.kcl_bad + 1 if abs(kcl_error(sample)) > self.limits.kcl_tolerance_A else 0
+            if self.kcl_bad >= self.limits.kcl_cycles:
+                faults.append('KCL_MISMATCH')
+
+        if self.state in ('STARTING', 'RUNNING') and faults:
+            self._enter_safe_hold(faults, 'fault')
+        elif self.state == 'STARTING':
+            self._starting(sample, now)
+        elif self.state == 'RUNNING':
+            # Safety path only; e-load commands come from command_tick() at command_hz.
+            self.psu_meas = sample.i_psu
+            self._record(sample, faults, **self.last_command)
+            return
+        if self.state == 'SAFE_HOLD':
+            self._safe_hold(sample, valid, dt_s)
+        self._record(sample, faults)
+
+    def current_request(self):
+        """Cell target for the next command: manual SET, or TORCS demand clamped to the stage limits."""
+        if self.demand_fn is None:
+            return self.request_A, None
+        raw = None if self.demand_hold else self.demand_fn()
+        if raw is None or not math.isfinite(raw):
+            self.request_A = 0.0  # no fresh TORCS demand (or hold): keep the cell at ~0 A
+            return 0.0, raw
+        self.request_A = max(-self.limits.discharge_max_A, min(self.limits.charge_max_A, raw))
+        return self.request_A, raw
+
+    def command_tick(self):
+        """Fast path: send the e-load setpoint for the latest cell target (RUNNING only)."""
+        if self.state != 'RUNNING' or self.psu_meas is None:
+            return
+        now = self.clock()
+        dt_s = 0.0 if self.last_cmd_s is None else now - self.last_cmd_s
+        self.last_cmd_s = now
+        request, raw = self.current_request()
+        target, achievable, saturated = eload_target(self.psu_meas, request, self.limits)
+        new = slew(self.setpoint_A, target, dt_s, self.limits.slew_A_per_s)
+        if abs(new - self.setpoint_A) >= 0.0001 or not self.last_command:
+            self.setpoint_A = new
+            self._command(new)
+        self.last_command = dict(target=round(target, 4), achievable_cell_A=round(achievable, 4),
+                                 saturated=saturated, demand_raw_A=None if raw is None else round(raw, 4))
+        self.events.append({'host_s': round(now, 4), 'event': 'cmd', 'request_A': round(request, 4),
+                            'demand_raw_A': self.last_command['demand_raw_A'],
+                            'setpoint_A': round(self.setpoint_A, 4), 'psu_meas_A': self.psu_meas})
+
+    def _starting(self, sample, now):
+        if now - self.started_s > self.limits.startup_timeout_s:
+            self._enter_safe_hold(['STARTUP_TIMEOUT'], 'fault')
+            return
+        if not self.cell_connected:
+            return  # hold the pre-connect setpoint; the PSU supplies only the e-load
+        psu_on = sample.i_psu >= self.limits.psu_on_min_A
+        if psu_on:
+            # Track the measured PSU current so the cell stays at ~0 A before RUNNING.
+            self.setpoint_A = min(self.limits.eload_max_A, max(0.0, sample.i_psu))
+            self._command(self.setpoint_A)
+        self.neutral_ok = self.neutral_ok + 1 if psu_on and abs(sample.i_cell) <= self.limits.neutral_band_A else 0
+        if self.neutral_ok >= self.limits.neutral_samples:
+            self.state = 'RUNNING'
+            self.request_A = 0.0
+            self.psu_meas, self.last_cmd_s, self.last_command = sample.i_psu, now, {}
+            self._event('RUNNING', psu_A=sample.i_psu)
+            self.log(f'RUNNING: PSU {sample.i_psu:.3f} A, cell {sample.i_cell:+.3f} A. ' +
+                     ('Following TORCS demand.' if self.demand_fn else 'Use SET <A> to change the cell current.'))
+
+    def toggle_hold(self):
+        if self.demand_fn is None:
+            return self.set_cell(0.0)
+        self.demand_hold = not self.demand_hold
+        return 'NEUTRAL hold ON: cell target 0 A, TORCS ignored.' if self.demand_hold else 'Following TORCS again.'
+
+    def _enter_safe_hold(self, faults, reason):
+        self.state = 'SAFE_HOLD'
+        if faults:
+            self.fault = faults
+        self.stop_reason = reason
+        self.request_A = 0.0
+        self.psu_off_count = 0
+        self._event('SAFE_HOLD', reason=reason, faults=faults)
+        self.log(('FAULT ' + ','.join(faults) + ': ' if faults else 'STOP: ') +
+                 'e-load now follows the PSU so the cell goes to ~0 A. '
+                 '>>> DISCONNECT THE CELL and type DISCONNECTED, or SWITCH THE PSU OUTPUT OFF <<<')
+
+    def _turn_off(self, why):
+        if not (self._command(0.0) and self._io(lambda: self.load.input(False), 'input OFF')):
+            self.log('E-load did not confirm input OFF; retrying. If this repeats, switch the e-load input OFF '
+                     'by hand (press Local first).')
+            return  # stay in SAFE_HOLD; the next sample retries
+        self.setpoint_A = 0.0
+        self.state = 'OFF'
+        self.disconnect_probe = 0
+        self._event('OFF', why=why)
+        self.log(f'{why}; e-load input OFF. Bench is safe' +
+                 ('' if why.startswith('PSU') else ' - switch the PSU output off now') + '. Type QUIT to exit.')
+
+    def _safe_hold(self, sample, valid, dt_s):
+        if not valid:
+            return  # keep the last setpoint; no fresh PSU reading to follow
+        if self.disconnect_probe:
+            if sample.i_cell > self.limits.neutral_band_A:
+                self.disconnect_probe = 0
+                self._event('DISCONNECT_REJECTED', i_cell=sample.i_cell)
+                self.log(f'Cell still connected (it started charging at {sample.i_cell:+.3f} A). '
+                         'Back to neutral; disconnect the cell and try DISCONNECTED again.')
+            else:
+                self.disconnect_probe += 1
+                if self.disconnect_probe > self.limits.disconnect_probe_samples:
+                    self._turn_off('Cell disconnect confirmed')
+                return
+        if sample.i_psu <= self.limits.psu_off_max_A:
+            self.psu_off_count += 1
+        else:
+            self.psu_off_count = 0
+            self.setpoint_A = min(self.limits.eload_max_A, max(0.0, sample.i_psu))
+            self._command(self.setpoint_A)
+        if self.psu_off_count >= self.limits.psu_off_samples:
+            self._turn_off('PSU is off')
+
+    def check_stale(self):
+        """Called between samples: fault if the ESP32 stream has stopped."""
+        if self.state in ('STARTING', 'RUNNING') and self.last_sample is not None:
+            if self.clock() - self.last_sample.host_s > self.limits.esp32_stale_s:
+                self._enter_safe_hold(['ESP32_STALE'], 'fault')
+
+    def _command(self, amps):
+        return self._io(lambda: self.load.set_current(round(amps, 4)), f'set {amps:.4f} A')
+
+    def _io(self, fn, what):
+        """Run one e-load operation. A failure (after the adapter's retries) never crashes the
+        bench: in STARTING/RUNNING it enters SAFE_HOLD, otherwise it is reported and retried later."""
+        try:
+            fn()
+            self.io_failures = 0
+            return True
+        except Exception as exc:  # serial/protocol errors from the BK8500 driver
+            self.io_failures = getattr(self, 'io_failures', 0) + 1
+            self.io_failures_total = getattr(self, 'io_failures_total', 0) + 1
+            self._event('ELOAD_IO_ERROR', what=what, error=repr(exc))
+            if self.io_failures == 1 or self.io_failures % 20 == 0:
+                self.log(f'E-LOAD NOT RESPONDING ({what}): {exc!r}. '
+                         '>>> If this persists: SWITCH THE PSU OFF, then the e-load input OFF by hand <<<')
+            if self.state in ('STARTING', 'RUNNING'):
+                self._enter_safe_hold(['ELOAD_COMM_ERROR'], 'fault')
+            return False
+
+    def _event(self, name, **fields):
+        self.events.append({'host_s': round(self.clock(), 4), 'event': name, **fields})
+
+    def _record(self, sample, faults, **extra):
+        self.events.append({'host_s': round(self.clock(), 4), 'event': 'cycle', 'state': self.state,
+                            't_ms': sample.t_ms, 'i_eload': sample.i_eload, 'i_psu': sample.i_psu,
+                            'i_cell': sample.i_cell, 'v_cell': sample.v_cell, 'esp32_state': sample.state,
+                            'request_A': self.request_A, 'setpoint_A': round(self.setpoint_A, 4),
+                            'kcl_error_A': round(kcl_error(sample), 4) if not any(
+                                isinstance(v, float) and math.isnan(v) for v in
+                                (sample.i_cell, sample.i_psu, sample.i_eload)) else None,
+                            'faults': faults, **extra})
+
+    def status(self):
+        s = self.last_sample
+        base = f'{self.state}' + (f' FAULT={",".join(self.fault)}' if self.fault else '')
+        if not s:
+            return base + ' (no ESP32 sample yet)'
+        return (f'{base} | cell {s.i_cell:+.3f} A (target {self.request_A:+.3f}) V {s.v_cell:.3f} | '
+                f'PSU {s.i_psu:.3f} A | e-load meas {s.i_eload:.3f} A set {self.setpoint_A:.3f} A | ESP32 {s.state}')
+
+
+# ------------------------------------------------------------------ devices
+
+class Bk8500Load:
+    """Thin adapter over the existing BK8500 driver (bench/bk8500/instrument.py)."""
+
+    def __init__(self, port, max_setpoint_A, address=0, baud=9600):
+        import serial
+        from instrument import BK8500
+        # A 26-byte reply takes ~7 ms at 38400 baud (~27 ms at 9600); 0.25 s bounds a lost reply.
+        link = serial.Serial(port=None, baudrate=baud, timeout=0.25, write_timeout=0.25)
+        link.port = port
+        link.dtr = link.rts = True
+        link.open()
+        self.link = link
+        self.device = BK8500(link, address, max_setpoint_A=max_setpoint_A)
+        identity = self.device.identify()
+        if identity['model'] != '8500':
+            raise RuntimeError(f"Unexpected load model {identity['model']!r}")
+        self.device.remote()
+        self.device.fixed_cc()
+        self.device.set_current(0)
+        self.device.input(False)
+
+    retries = 0
+
+    def _retry(self, fn, *args, attempts=3):
+        """Setpoint/input writes are idempotent, so a garbled or lost reply is simply retried.
+        query() clears the input buffer before each attempt."""
+        last = None
+        for attempt in range(attempts):
+            try:
+                return fn(*args)
+            except Exception as exc:
+                last = exc
+                if attempt < attempts - 1:
+                    self.retries += 1
+                    time.sleep(0.01)
+        raise last
+
+    def set_current(self, amps):
+        self._retry(self.device.set_current, amps)
+
+    def input(self, on):
+        self._retry(self.device.input, on)
+
+    def measure(self):
+        return self._retry(self.device.measure)
+
+    def close(self):
+        try:
+            self.device.query(0x20, b'\x00', setter=True)  # back to LOCAL so the front panel works
+        except Exception:
+            pass
+        try:
+            self.link.close()
+        except Exception:
+            pass
+
+
+class MockBench:
+    """Software stand-in for PSU + e-load + cell + ESP32 (no hardware)."""
+
+    def __init__(self, psu_A=1.0, v_ocv=3.6, r_ohm=0.1, clock=time.perf_counter):
+        self.psu_on = False
+        self.psu_A = psu_A
+        self.psu_cv = v_ocv + 0.02       # PSU voltage set by hand to about the cell voltage
+        self.cell_connected = False
+        self.v_ocv, self.r_ohm = v_ocv, r_ohm
+        self.load_A, self.load_on = 0.0, False
+        self.clock = clock
+        self.t_ms = 0
+        self.overrides = {}
+
+    # load interface
+    def set_current(self, amps):
+        if not 0 <= amps <= ABS_ELOAD_MAX_A:
+            raise ValueError('mock e-load setpoint out of range')
+        self.load_A = amps
+
+    def input(self, on):
+        self.load_on = bool(on)
+
+    def close(self):
+        pass
+
+    # sensing
+    def sample(self):
+        self.t_ms += 100
+        demand = self.load_A if self.load_on else 0.0
+        if self.cell_connected:
+            i_psu = self.psu_A if self.psu_on else 0.0   # PSU in CC (voltage limit above the cell)
+            i_load = demand
+            i_cell = i_psu - i_load
+            v = self.v_ocv + i_cell * self.r_ohm
+        elif self.psu_on:
+            # No cell: the PSU holds its set voltage and supplies only what the e-load sinks.
+            i_psu = i_load = min(demand, self.psu_A)
+            i_cell, v = 0.0, self.psu_cv
+        else:
+            i_psu = i_load = i_cell = v = 0.0
+        row = dict(host_s=self.clock(), t_ms=self.t_ms, i1_A=i_load, i2_A=i_psu, i3_A=i_cell,
+                   vbus3_V=v, state='OK', src='HW')
+        row.update(self.overrides)
+        return Sample.from_row(row, 'charging')
+
+
+# ------------------------------------------------------------------ CLI
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--device', choices=('mock', 'hardware'), default='mock')
+    ap.add_argument('--esp32-port', help='ESP32 sensing board port (hardware), e.g. COM11')
+    ap.add_argument('--eload-port', help='BK8500 IT-E132 port (hardware), e.g. COM10')
+    ap.add_argument('--cell-positive', choices=('charging',), default='charging',
+                    help='Flashed firmware must report charging as positive (APS380 copy)')
+    ap.add_argument('--confirm-psu-1A-vlimit', action='store_true',
+                    help='Operator confirms: PSU set by hand to 1 A CC with voltage limit <= 4.18 V')
+    ap.add_argument('--confirm-fuse-and-operator', action='store_true',
+                    help='Operator confirms: fuse in the cell path and a person ready to switch the PSU off')
+    for name, default in (('eload-max-A', 2.0), ('charge-max-A', 0.5), ('discharge-max-A', 0.5),
+                          ('v-min', 3.0), ('v-max', 4.18), ('slew-A-per-s', 5.0)):
+        ap.add_argument('--' + name, type=float, default=default)
+    ap.add_argument('--eload-baud', type=int, choices=(4800, 9600, 19200, 38400), default=9600,
+                    help='Must match the BK8500 front-panel setting (38400 is the fastest the 8500 offers)')
+    ap.add_argument('--command-hz', type=float, default=10.0, help='E-load command rate in RUNNING (1-30)')
+    ap.add_argument('--demand', choices=('manual', 'torcs'), default='manual',
+                    help='manual: SET <A>; torcs: follow live TORCS cell demand')
+    ap.add_argument('--torcs', choices=('g29', 'keyboard', 'ai', 'listen'), default='g29',
+                    help='With --demand torcs: input mode, or listen to an already running TORCS')
+    ap.add_argument('--keyboard-profile', choices=('3s', '5s', '8s'))
+    ap.add_argument('--demand-gain', type=float, default=1.0,
+                    help='Multiplier on the standard TORCS cell demand (scale 0.06: ~-0.9 A at full power)')
+    ap.add_argument('--demand-stale-s', type=float, default=0.5,
+                    help='TORCS demand older than this is ignored (cell target 0 A)')
+    ap.add_argument('--propulsion-feedback', action='store_true',
+                    help='TORCS mode: limit vehicle propulsion from measured-cell SOC -> Rint SOP')
+    init = ap.add_mutually_exclusive_group()
+    init.add_argument('--initial-soc', type=float, help='Initial cell SOC fraction (0-1), operator-asserted')
+    init.add_argument('--initial-ocv-V', type=float, help='Rested cell voltage used as OCV for the initial SOC')
+    ap.add_argument('--sop-config', type=Path, help='Rint SOP parameters (default bench/battery/rint_sop_bench.json)')
+    ap.add_argument('--output-dir', type=Path)
+    args = ap.parse_args(argv)
+    if args.propulsion_feedback:
+        if args.demand != 'torcs':
+            ap.error('--propulsion-feedback needs --demand torcs')
+        if args.initial_soc is None and args.initial_ocv_V is None:
+            ap.error('--propulsion-feedback needs --initial-soc or --initial-ocv-V')
+        if args.initial_soc is not None and not 0 <= args.initial_soc <= 1:
+            ap.error('--initial-soc must be a fraction in [0, 1]')
+    elif args.initial_soc is not None or args.initial_ocv_V is not None or args.sop_config is not None:
+        ap.error('--initial-soc/--initial-ocv-V/--sop-config need --propulsion-feedback')
+    if not 1 <= args.command_hz <= 30:
+        ap.error('--command-hz must be in [1, 30]')
+    if not (math.isfinite(args.demand_gain) and 0 < args.demand_gain <= 10):
+        ap.error('--demand-gain must be in (0, 10]')
+    if not (math.isfinite(args.demand_stale_s) and 0.1 <= args.demand_stale_s <= 2):
+        ap.error('--demand-stale-s must be in [0.1, 2]')
+    try:
+        args.limits = BenchLimits(eload_max_A=args.eload_max_A, charge_max_A=args.charge_max_A,
+                                  discharge_max_A=args.discharge_max_A, v_min=args.v_min, v_max=args.v_max,
+                                  slew_A_per_s=args.slew_A_per_s).validate()
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.device == 'hardware':
+        if not (args.esp32_port and args.eload_port):
+            ap.error('hardware mode needs --esp32-port and --eload-port')
+        if args.esp32_port.strip().upper() == args.eload_port.strip().upper():
+            ap.error('ESP32 and e-load ports must differ')
+        if not (args.confirm_psu_1A_vlimit and args.confirm_fuse_and_operator):
+            ap.error('hardware mode needs --confirm-psu-1A-vlimit and --confirm-fuse-and-operator')
+    elif args.esp32_port or args.eload_port:
+        ap.error('mock mode does not take serial ports')
+    return args
+
+
+HELP = ('Commands: ' + ARM_PHRASE + ' | CONNECTED | SET <cell A, + = charge> (manual) | NEUTRAL (0 A; in '
+        'TORCS mode toggles a hold) | STOP | DISCONNECTED | STATUS | QUIT | RESET POWER (propulsion feedback) | '
+        '(mock only) PSU ON / PSU OFF / CELL ON / CELL OFF')
+
+
+def start_torcs(args, out, feedback=None):
+    """Reuse the existing TORCS receiver/launcher; returns (receiver, child, demand_fn)."""
+    sys.path.insert(0, str(ROOT / 'aps380_torcs_starter'))
+    sys.path.insert(0, str(ROOT / 'scripts'))
+    import subprocess
+    from instrument_control import LatestDemand
+    from torcs_live import LiveReceiver
+    demands = LatestDemand()
+    receiver = LiveReceiver(0, out / 'telemetry', demand_sink=demands, power_feedback=feedback)
+    if feedback is not None:
+        feedback.policy.configure(receiver.processor.cell, receiver.processor.profile)
+    receiver.start()
+    child = None
+    if args.torcs != 'listen':
+        import os
+        from live_torcs import prepare_launch_profile, RUNTIME
+        local = (prepare_launch_profile(args.torcs, args.keyboard_profile) if args.keyboard_profile
+                 else prepare_launch_profile(args.torcs))
+        env = dict(os.environ, APS380_LIVE_PORT=str(receiver.port),
+                   APS380_LIVE_REALTIME='1' if args.torcs == 'ai' else '0', APS380_TORCS_PROFILE=str(local),
+                   APS380_AI_LOG=str(out / 'driver.csv'))
+        if feedback is not None:
+            env['APS380_MOCK_POWER_LIMIT'] = '1'  # enable the native propulsion limiter
+        command = [str(RUNTIME / 'wtorcs.exe')]
+        if args.torcs == 'ai':
+            command += ['-r', str(local / 'race.xml')]
+        log = open(out / 'torcs.log', 'w', encoding='utf-8')
+        child = subprocess.Popen(command, cwd=RUNTIME, env=env, stdout=log, stderr=subprocess.STDOUT)
+    print(f'TORCS telemetry on UDP {receiver.port}' + ('' if child else ' (listen only)'))
+
+    def demand_fn():
+        value, _reason, _rev = demands.snapshot()
+        if value is None or time.perf_counter() - value.received_s > args.demand_stale_s:
+            return None
+        raw = value.requested_current_A if value.requested_current_A is not None else value.current_A
+        return raw * args.demand_gain
+
+    return receiver, child, demand_fn
+
+
+def run(args):
+    stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
+    out = args.output_dir or ROOT / '.local' / 'battery-bench' / stamp
+    out.mkdir(parents=True, exist_ok=True)
+    session = None
+    receiver = child = None
+    if args.device == 'mock':
+        bench = MockBench()
+        load = bench
+        last_mock = [0.0]
+
+        def next_sample():  # the APS380 ESP32 firmware streams at 10 Hz; emulate that rate
+            if time.perf_counter() - last_mock[0] < 0.1:
+                return None
+            last_mock[0] = time.perf_counter()
+            return bench.sample()
+    else:
+        import esp32_monitor
+        esp_args = esp32_monitor.parse_args(['--port', args.esp32_port, '--duration', '3600',
+                                             '--send', 'HDR', '--output-dir', str(out / 'esp32')])
+        session = esp32_monitor.Session(esp_args, log=lambda msg: print('ESP32: ' + str(msg)))
+        threading.Thread(target=session.read_loop, daemon=True, name='esp32').start()
+        # Wait briefly for the first ESP32 line so a dead link is reported at startup, not at ARM.
+        deadline = time.perf_counter() + 3.0
+        while time.perf_counter() < deadline and session.meta['stop_reason'] is None:
+            with session.lock:
+                if session.state.counts['DATA']:
+                    break
+            time.sleep(0.05)
+        with session.lock:
+            got = session.state.counts['DATA']
+        if session.meta['stop_reason']:
+            print(f"WARNING: ESP32 link failed on {args.esp32_port}: {session.meta['stop_reason']}. "
+                  'ARM will be rejected. QUIT, fix the port, and restart.')
+        elif not got:
+            print(f'WARNING: no ESP32 DATA on {args.esp32_port} within 3 s. The board may be stuck '
+                  '(press its EN/RST button or replug its USB). ARM will be rejected until data arrives.')
+        else:
+            print(f'ESP32 streaming on {args.esp32_port} ({got} lines in the first seconds).')
+        load = Bk8500Load(args.eload_port, args.limits.eload_max_A, baud=args.eload_baud)
+        last_t = [None]
+
+        def next_sample():
+            with session.lock:
+                row = session.state.latest()
+            if row is None or row['t_ms'] == last_t[0]:
+                return None
+            last_t[0] = row['t_ms']
+            return Sample.from_row(row, args.cell_positive)
+
+    ctrl = BenchController(load, args.limits)
+    observer = feedback = None
+    if args.propulsion_feedback:
+        import battery_feedback as bf
+        from vehicle_power_limit import PowerFeedback
+        params = bf.load_sop_parameters(args.sop_config or bf.DEFAULT_SOP_CONFIG)
+        initial = (args.initial_soc if args.initial_soc is not None
+                   else bf.load_reference().soc_from_ocv(args.initial_ocv_V))
+        observer = bf.MeasuredSocObserver(params.capacity_Ah, initial,
+                                          stale_s=max(0.5, args.limits.esp32_stale_s))
+        policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state)
+        feedback = PowerFeedback(policy)
+        print(f'Propulsion feedback ON: initial SOC {initial:.3f}, gain {args.demand_gain:g}, '
+              f'SOP max {params.maximum_discharge_A} A / floor {params.minimum_voltage_V} V / R0 {params.r0_ohm} ohm')
+    if args.demand == 'torcs':
+        receiver, child, ctrl.demand_fn = start_torcs(args, out, feedback)
+    (out / 'config.json').write_text(json.dumps({
+        'device': args.device, 'limits': dataclasses.asdict(args.limits), 'esp32_port': args.esp32_port,
+        'eload_port': args.eload_port, 'eload_baud': args.eload_baud, 'command_hz': args.command_hz,
+        'demand': args.demand, 'torcs': args.torcs if args.demand == 'torcs' else None,
+        'demand_gain': args.demand_gain}, indent=2), encoding='utf-8')
+    print(f'Battery bench ({args.device.upper()}, demand={args.demand}, {args.command_hz:g} Hz commands, '
+          f'slew {args.limits.slew_A_per_s:g} A/s). Output: {out}')
+    print(f'Stage limits: charge <= {args.limits.charge_max_A} A, discharge <= {args.limits.discharge_max_A} A, '
+          f'e-load <= {args.limits.eload_max_A} A, cell {args.limits.v_min}-{args.limits.v_max} V')
+    print('E-load input is OFF. Procedure: cell DISCONNECTED, PSU ON (voltage = cell voltage, 1 A) -> '
+          + ARM_PHRASE + ' -> connect cell -> CONNECTED -> RUNNING -> SET ... -> STOP -> disconnect cell '
+          '-> DISCONNECTED -> PSU OFF.')
+    print(HELP)
+    commands = []
+    quit_event = threading.Event()
+
+    def console():
+        while not quit_event.is_set():
+            try:
+                commands.append(input('BATTERY> ').strip())
+            except EOFError:
+                commands.append('STOP')
+                return
+
+    threading.Thread(target=console, daemon=True).start()
+
+    def handle(cmd):
+        up = cmd.upper()
+        if up == ARM_PHRASE:
+            print(ctrl.arm())
+        elif up.startswith('SET '):
+            try:
+                print(ctrl.set_cell(float(cmd.split()[1])))
+            except (IndexError, ValueError):
+                print('Usage: SET <amps>, e.g. SET -0.25 (discharge) or SET 0.25 (charge)')
+        elif up == 'CONNECTED':
+            print(ctrl.connected())
+        elif up == 'DISCONNECTED':
+            print(ctrl.disconnected())
+        elif up == 'NEUTRAL':
+            print(ctrl.toggle_hold())
+        elif up == 'STOP':
+            print(ctrl.stop())
+        elif up == 'STATUS':
+            print(ctrl.status())
+            if feedback is not None:
+                snap, last = observer.snapshot(), feedback.latest
+                print(f"  SOC {100 * snap['soc']:.2f}% (gaps {snap['gaps']}) | SOP "
+                      f"{last.get('sop_max_discharge_W', float('nan')):.2f} W | TORCS availability "
+                      f"requested {last.get('vehicle_limit_requested_fraction', float('nan')):.3f} applied "
+                      f"{last.get('vehicle_limit_applied_fraction', float('nan')):.3f} "
+                      f"({last.get('vehicle_limit_state', '-')}) {feedback.error}")
+        elif up == 'RESET POWER':
+            if feedback is None:
+                print('Propulsion feedback is not enabled.')
+            else:
+                feedback.request_reset()
+                print('Propulsion RESET requested (applies while the bench is RUNNING with fresh data).')
+        elif up == 'QUIT':
+            if ctrl.state in ('DISARMED', 'OFF'):
+                quit_event.set()
+            else:
+                print(f'Cannot quit in {ctrl.state}: type STOP and switch the PSU off first.')
+        elif args.device == 'mock' and up in ('PSU ON', 'PSU OFF'):
+            bench.psu_on = up == 'PSU ON'
+            print(f'(mock) PSU output {"ON" if bench.psu_on else "OFF"}')
+        elif args.device == 'mock' and up in ('CELL ON', 'CELL OFF'):
+            bench.cell_connected = up == 'CELL ON'
+            print(f'(mock) cell {"connected" if bench.cell_connected else "disconnected"}')
+        elif cmd:
+            print('Unknown. ' + HELP)
+
+    interrupts = 0
+    period = 1.0 / args.command_hz
+    next_cmd = time.perf_counter()
+    try:
+        while not quit_event.is_set():
+            try:
+                while commands:
+                    handle(commands.pop(0))
+                if quit_event.is_set():
+                    break
+                try:
+                    sample = next_sample()
+                except Exception as exc:  # never let a sensing hiccup end the program
+                    print(f'ESP32 sample error: {exc!r}')
+                    sample = None
+                if sample is not None:
+                    ctrl.step(sample)          # safety path at the ESP32 rate (10 Hz)
+                    if observer is not None:
+                        observer.update(sample)
+                else:
+                    ctrl.check_stale()
+                now = time.perf_counter()
+                if now >= next_cmd:
+                    ctrl.command_tick()        # fast path: e-load setpoint at command_hz
+                    next_cmd = max(next_cmd + period, now)
+                time.sleep(0.005)
+            except KeyboardInterrupt:
+                interrupts += 1
+                if interrupts >= 2 or ctrl.state in ('DISARMED', 'OFF'):
+                    break  # second Ctrl+C: leave now (warning printed below)
+                print('Ctrl+C: STOP requested. The e-load keeps following the PSU so the cell stays at ~0 A.\n'
+                      '>>> Switch the PSU OFF; the program exits by itself once the e-load is off. '
+                      'Ctrl+C again to force exit. <<<')
+                ctrl.stop('operator_interrupt')
+            if ctrl.state == 'OFF' and interrupts:
+                break
+    finally:
+        with open(out / 'control.jsonl', 'w', encoding='utf-8') as fh:
+            for event in ctrl.events:
+                fh.write(json.dumps(event) + '\n')
+        if session is not None:
+            session.stop_event.set()
+            session.finish()
+        if receiver is not None:
+            try:
+                if feedback is not None:
+                    feedback.request_stop()  # command zero propulsion before closing
+                    time.sleep(0.3)
+                receiver.begin_shutdown()
+                if child is not None and child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=10)
+                receiver.close()
+            except Exception as exc:  # never block the e-load warning/cleanup below
+                print(f'TORCS receiver shutdown error: {exc!r}')
+        if ctrl.state not in ('DISARMED', 'OFF'):
+            print(f'WARNING: exiting in {ctrl.state}. The e-load keeps its last setpoint '
+                  f'({ctrl.setpoint_A:.3f} A). Switch the PSU off, then the e-load input off by hand.')
+        load.close()
+        print(f'Saved control.jsonl in {out}')
+    return 0
+
+
+def main(argv=None):
+    return run(parse_args(argv))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
