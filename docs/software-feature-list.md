@@ -1,0 +1,405 @@
+# APS380 Software Feature List
+
+Status of the software features for the final report, as of 2026-11-29. It is based on the code in
+this repository, its automated tests and the recorded bench runs of 2026-11-25 (`.local/`, not
+committed). Hardware, firmware, PCB and independent protection belong to other team members and
+are listed only where the software depends on them.
+
+## Status labels
+
+| Label | Meaning |
+|---|---|
+| **Implemented** | The code exists in this repository and runs. |
+| **Mock Tested** | Covered by automated tests or mock/offline runs without hardware (unit tests, `MockBench`, synthetic or replayed logs). |
+| **Hardware Tested** | Exercised on the real bench (ESP32 + BK8500 + PSU + one 18650 cell, TORCS driven by a G29), with recorded logs. This means "ran correctly on hardware"; it does **not** mean the accuracy of a model or a sensor was validated. |
+| **Experimental** | Works, but rests on unvalidated parameters or assumptions, or only part of it was exercised on hardware. |
+| **Missing** | Not implemented. |
+
+A feature can carry several labels (for example Implemented + Mock Tested + Hardware Tested). A
+feature that has never run on hardware is never labelled Hardware Tested, even if it is fully
+tested in mock.
+
+Automated test suites (all passing on 2026-11-29): `aps380_torcs_starter` 299, `bench/battery`
+154, `bench/bk8500` 110, `bench/esp32` 41. Native C++ tests live in `scripts/tests/` and were not
+re-run in this period.
+
+## Summary
+
+| # | Feature | Status | Mock | Hardware |
+|---|---|---|---|---|
+| 1 | Reduced-order EV powertrain in TORCS | Implemented, Experimental | Yes | Used in HIL runs |
+| 2 | Lift-off regenerative braking | Implemented | Yes | Yes (11/25) |
+| 3 | Brake-pedal regenerative braking | **Missing** | – | – |
+| 4 | Reverse gear | **Missing** | – | – |
+| 5 | TORCS live telemetry (UDP 50 Hz) and report | Implemented | Yes | Yes (11/25) |
+| 6 | Driver inputs (G29, keyboard, AI) | Implemented | Yes | G29 yes (11/25) |
+| 7 | TORCS HUD overlay | Implemented, needs fixes | Yes | Shown in 11/25 runs |
+| 8 | Vehicle power to cell current scaling and demand gain | Implemented | Yes | Yes (11/25, gain 4.5) |
+| 9 | Battery bench state machine and software safety checks | Implemented | Yes | Partly |
+| 10 | Bench manual mode (`SET`) | Implemented | Yes | Yes |
+| 11 | Bench TORCS current tracking (20 Hz e-load commands) | Implemented | Yes | Yes |
+| 12 | E-load I/O retry and comm-error stop | Implemented | Yes | No |
+| 13 | Live `control.jsonl` and extended `config.json` | Implemented | Yes | No |
+| 14 | ESP32 serial monitor and `raw.log` | Implemented | Yes | Yes |
+| 15 | ESP32 live plot (`esp32_plot.py`) | Implemented | Yes | Yes |
+| 16 | Cell temperature measurement | **Missing** (RTD disabled) | – | – |
+| 17 | Coulomb-counting cell SOC (measured current) | Implemented, Experimental | Yes | Yes (11/25) |
+| 18 | Initial-SOC labelling | Implemented | Yes | No |
+| 19 | `OCV CHECK` (CC-SOC vs OCV-SOC, record only) | Implemented | Yes | No |
+| 20 | Run-to-run SOC continuity (`SOC_FINAL`, `--continue-from`) | Implemented | Yes | No |
+| 21 | Rint discharge SOP | Implemented, Experimental | Yes | Yes (11/25) |
+| 22 | SOP to TORCS propulsion limit | Implemented, Experimental | Yes | Onset only |
+| 23 | Charge SOP / high-SOC regeneration limit | **Missing** | – | – |
+| 24 | Temperature-dependent SOP | **Missing** | – | – |
+| 25 | Offline run analysis (`analyze_bench_run.py`) | Implemented | Yes | On 11/25 logs |
+| 26 | Live data layer for the dashboard (`bench_live.py`) | Implemented | Yes | 11/25 replay only |
+| 27 | Main Battery Dashboard (GUI page 1, `bench_dashboard.py`) | Implemented | Yes | No (11/25 replay only) |
+| 28 | Math/Validation GUI (GUI page 2, `bench_validation.py`) | Implemented | Yes | No (11/25 logs only) |
+| 29 | Existing Tk dashboard `LiveDisplay` (BK8500/mock path) | Implemented | Yes | No (not connected to the ESP32 bench) |
+| 30 | BK8500 driver and BK8500-only live path | Implemented | Yes | Driver: replay tests only |
+| 31 | BK8500 / PSU readback logging in the battery bench | **Missing** | – | – |
+| 32 | Automatic OCV-based SOC correction | Not implemented by design | – | – |
+
+## Details
+
+### Vehicle simulation (TORCS)
+
+**1. Reduced-order EV powertrain**
+- **Purpose:** an electric motor, battery and regeneration model replaces the combustion engine in
+  TORCS, so vehicle power can be mapped to cell current.
+- **Files:** `external/torcs-1.3.10/src/modules/simu/simuv2/aps380_ev.h`, `simu.cpp`;
+  `scripts/configure_tesla.py`; `docs/tesla-experiment.md`.
+- **Status:** Implemented, Experimental.
+- **Tests:** `scripts/tests/ev_kernel_test.cpp`; `aps380_torcs_starter/validate_ev_drive.py`. It ran in
+  every 2026-11-25 run.
+- **Limitations:**
+  - Reduced-order model, not calibrated to a real vehicle.
+  - Propulsion switches off at `maxSpeed`, so at top speed (~225 km/h) the motor power toggles
+    between 0 and 202 kW, and the cell request with it.
+- **Remaining:** optional smoothing of the top-speed cut-off (native change and TORCS rebuild).
+
+**2. Lift-off regenerative braking**
+- **Purpose:** negative motor torque when the accelerator is released.
+- **Files:** `aps380_ev.h` (regeneration branch).
+- **Status:** Implemented.
+- **Tests:** `ev_kernel_test.cpp`.
+- **Hardware:** on 2026-11-25 regeneration reached the cell as charge requests up to about +0.96 A.
+- **Limitations:**
+  - 100 Nm / 60 kW, fading below 2 m/s.
+  - On the bench, charging saturates near +1 A (PSU 1 A, `charge_max_A` 1 A).
+  - Not limited at high SOC (see 23).
+- **Remaining:** none for lift-off regeneration.
+
+**3. Brake-pedal regenerative braking — Missing**
+- The brake pedal only applies friction braking and blocks propulsion above 5 % pedal. It adds no
+  regeneration (`aps380_ev.h`).
+- **Remaining:**
+  - Add brake-proportional regeneration within the existing torque and power limits.
+  - Add C++ tests.
+  - Rebuild TORCS and run `scripts/validate_vehicle_power.py`.
+  - Bench effect is limited by the +1 A charge ceiling.
+
+**4. Reverse gear — Missing**
+- Electric cars are forced to gear 1 every step (`simu.cpp`, "Forward-only experiment").
+  `auto reverse` is off for the human driver.
+- The telemetry has no gear field.
+- **Remaining:**
+  - Allow R only at low speed with the brake pressed.
+  - Keep auto-reverse off.
+  - Add gear to the telemetry.
+  - Add C++ tests and rebuild TORCS.
+
+**5. TORCS live telemetry and report**
+- **Purpose:** native UDP telemetry at 50 Hz to Python (`LiveReceiver`). It is logged to
+  `telemetry/received.jsonl`, flushed per sample, with reports at shutdown.
+- **Files:** `aps380_torcs_starter/torcs_live.py`; native publisher (`scripts/tests/live_publisher_test.cpp`).
+- **Status:** Implemented.
+- **Tests:** `test_torcs_live.py`, including the `live_profile.csv` fix.
+- **Hardware:** all 2026-11-25 TORCS runs.
+- **Limitations:** the report is written at shutdown. Runs before the CSV fix have truncated
+  `live_profile.csv`; `received.jsonl` is complete.
+- **Remaining:** none.
+
+**6. Driver inputs**
+- **Purpose:** drive TORCS with a Logitech G29, the keyboard or the TORCS AI.
+- **Files:** `bench/bk8500/live_torcs.py` (launch profiles); `docs/g29-recording.md`, `docs/keyboard-driving.md`.
+- **Status:** Implemented.
+- **Tests:** keyboard tests (`scripts/tests/keyboard_*`), AI smoke runs.
+- **Hardware:** G29 in all 2026-11-25 bench runs.
+- **Limitations:** none known for the project scope.
+- **Remaining:** none.
+
+**7. TORCS HUD overlay**
+- **Purpose:** in-game text with speed, pedals, pack and motor values, and the cell current target.
+- **Files:** `external/.../ssggraph/grboard.cpp`, `aps380_hud.h`; `aps380_torcs_starter/driver_feedback.py`.
+- **Status:** Implemented, but some text is wrong for the battery bench.
+- **Tests:** `scripts/tests/hud_feedback_test.cpp`, driver-feedback tests.
+- **Limitations:**
+  - It always prints "Visual feedback only; no power derating." and "Physical cell V / I / T: NOT
+    CONNECTED".
+  - The cell request, bounds, "Limit use" and limit alerts use the TORCS current before the bench
+    gain and the prototype bounds (−2/+1 A), not the bench values (×4.5, −5/+1 A).
+  - It shows no measured SOC, SOP, propulsion fraction, limiter state or gear.
+- **Remaining:** correct the text (minimum). Optionally extend the HUD packet with bench values.
+  Both need a TORCS rebuild.
+
+### Power scaling and bench control
+
+**8. Vehicle power to cell current, demand gain**
+- **Purpose:** map pack power to a signed cell current (charging positive). The bench multiplies
+  it by `--demand-gain` and clamps it to the stage limits.
+- **Files:** `aps380_torcs_starter/cell_scaling.py`, `torcs_live.py`; `bench/battery/battery_bench.py`
+  (`start_torcs`, `current_request`, `eload_target`).
+- **Status:** Implemented.
+- **Tests:** starter tests; `test_battery_bench.py`.
+- **Hardware:** 2026-11-25 with gain 4.5; the offline check found a gain ratio of 4.500.
+- **Limitations:**
+  - The e-load saturates when a charge request exceeds the PSU current (up to 17 % of RUNNING time
+    in the 15:03 run).
+  - The e-load slews at 5 A/s.
+- **Remaining:** none.
+
+**9. Bench state machine and software safety checks**
+- **Purpose:** the bench moves through DISARMED → STARTING → RUNNING → SAFE_HOLD → OFF. It checks
+  voltage window, charge/discharge current, PSU current, KCL residual, ESP32 stale data and CRIT state.
+- **Files:** `bench/battery/battery_bench.py`.
+- **Status:** Implemented.
+- **Tests:** `test_battery_bench.py`.
+- **Hardware:**
+  - Stop sequence and `SAFE_HOLD` → `OFF` on every 2026-11-25 run.
+  - `ESP32_STALE` (15:03 run) and `CELL_UNDERVOLTAGE` (15:33 run) were triggered.
+- **Limitations:**
+  - KCL, over-current and PSU faults were not triggered on hardware.
+  - Software checks are not physical protection.
+  - If the ESP32 link is lost, the e-load keeps its last setpoint (hardware side, to be confirmed
+    with the owner).
+- **Remaining:** none in software; the hardware protection is owned by the hardware team.
+
+**10. Bench manual mode** (`SET <A>`)
+- **Status:** Implemented.
+- **Tests:** `test_battery_bench.py`.
+- **Hardware:** Hardware Tested (2026-11-25 14:17, ±0.25 A tracked in 0.1–0.2 s).
+
+**11. Bench TORCS current tracking**
+- **Purpose:** e-load commands at 20 Hz follow the gain-applied TORCS demand.
+- **Status:** Implemented.
+- **Tests:** mock tests.
+- **Hardware:** Hardware Tested (six runs on 2026-11-25, up to ~19 min). Offline analysis:
+  - Steady-state error: MAE 4–9 mA.
+  - Lag: about 0.20–0.25 s.
+  - Whole-run RMSE: 0.27–0.91 A.
+- **Limitations:** large transient errors at request steps, caused by the 5 A/s slew and the
+  top-speed toggling (see 1).
+- **Remaining:** none required.
+
+**12. E-load I/O retry and `ELOAD_COMM_ERROR` → `SAFE_HOLD`**
+- **Status:** Implemented. Added after a real `ProtocolError` on 2026-11-25.
+- **Tests:** Mock Tested (unit tests).
+- **Hardware:** not triggered on hardware since.
+
+**13. Live `control.jsonl` and extended `config.json`**
+- **Contents:**
+  - events are appended and flushed live;
+  - `config.json` holds the gain, feedback settings, SOC init, SOP parameters, OCV-check policy
+    and start time;
+  - shutdown and report errors are logged.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+- **Hardware:** not yet used on hardware (added after 2026-11-25).
+
+### ESP32 sensing (software side)
+
+**14. ESP32 serial monitor and `raw.log`**
+- **Files:** `bench/esp32/esp32_monitor.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+- **Hardware:** Hardware Tested (monitor sessions with 0 gaps and 0 malformed lines; all bench runs).
+- **Limitations:** 8 mA current LSB; 1–2 LSB offsets.
+
+**15. ESP32 live plot**
+- **Files:** `bench/esp32/esp32_plot.py`, run with `--port` or `--follow-log`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+- **Hardware:** Hardware Tested (used during bench runs).
+- **Limitations:** shows ESP32 values only.
+
+**16. Cell temperature — Missing**
+- The RTD is disabled in the firmware (`ENABLE_RTD = false`). `temp_C` is NaN, and every SOP uses
+  25 °C.
+- **Remaining:** RTD fix (hardware/firmware owner). The software already passes the measured value
+  through and shows NOT AVAILABLE while it is missing.
+
+### SOC and SOP
+
+**17. Coulomb-counting cell SOC**
+- **Purpose:** SOC from ESP32 CH3 current on the ESP32 clock. Gaps over 1 s and reboots re-anchor
+  without integrating the missing time.
+- **Files:** `bench/battery/battery_feedback.py` (`MeasuredSocObserver`), `aps380_torcs_starter/cell_soc.py`.
+- **Status:** Implemented, Experimental.
+- **Tests:** Mock Tested.
+- **Hardware:** Hardware Tested (2026-11-25). The offline replay equals the live value, and the
+  net charge agrees with the firmware counters within 0.3 %.
+- **Limitations:**
+  - The absolute SOC is not validated.
+  - Capacity (3.5 Ah) and the initial value are assumptions.
+  - On 2026-11-25 every run restarted from the same declared 38.6 %.
+  - CC vs OCV disagreement over that day was about 7 %p.
+- **Remaining:** anchor the first run from a rested voltage, then chain the later runs (20).
+
+**18. Initial-SOC labelling**
+- **Purpose:** each run records how its SOC was initialized, as `asserted`, `approximate`,
+  `unqualified` or `carried`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+- **Hardware:** not yet used on hardware.
+
+**19. `OCV CHECK`**
+- **Purpose:** compare CC-SOC with the candidate OCV curve at a rest, record only.
+- **Files:** `bench/battery/ocv_check.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested, plus an offline replay of the 2026-11-25 logs.
+- **Hardware:** not yet used on hardware.
+- **Limitations:**
+  - The OCV curve comes from the literature and is not measured on our cell.
+  - Short rests under-read the OCV after discharge.
+  - No `qualified` result is possible without a 1 h rest and a temperature reading.
+
+**20. Run-to-run SOC continuity**
+- **Purpose:** carry the final SOC of one run into the next.
+  - `SOC_FINAL` is written at shutdown.
+  - `--continue-from` reads it and refuses missing, damaged, incompatible, out-of-order or skipped
+    runs.
+- **Files:** `bench/battery/soc_continuity.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested (multi-run mock chains, every normal shutdown path).
+- **Hardware:** not yet used on hardware.
+- **Limitations:** charge between runs is unknown and is not corrected.
+
+**21. Rint discharge SOP**
+- **Purpose:** the maximum discharge power and current from the OCV(SOC), R0, the 3.0 V floor, the
+  5 A cap and the SOC reserve.
+- **Files:** `aps380_torcs_starter/cell_sop.py`, `bench/battery/rint_sop_bench.json`.
+- **Status:** Implemented, Experimental.
+- **Tests:** Mock Tested.
+- **Hardware:** computed live on 2026-11-25 (Hardware Tested as software).
+- **Limitations:** R0 = 0.1 Ω, the OCV curve and the temperature (25 °C) are unvalidated assumptions.
+
+**22. SOP to TORCS propulsion limit**
+- **Purpose:** the SOP gives an available propulsion fraction. It goes to TORCS over UDP to the
+  native limiter, which scales motor torque. Full throttle cannot bypass it.
+- **Files:** `aps380_torcs_starter/vehicle_power_limit.py`, `bench/battery/battery_feedback.py`,
+  `external/.../simuv2/aps380_power_limit.h`.
+- **Status:** Implemented, Experimental.
+- **Tests:** Mock Tested (`test_vehicle_power_limit.py`, `scripts/validate_vehicle_power.py`).
+- **Hardware:**
+  - **Only the onset** was reached on hardware: the 15:13 run's request fell to 0.996 below
+    ~32.5 % CC-SOC.
+  - In the 14:50 run the `FAULT_STALE` latch cut propulsion to 0 for ~20 % of RUNNING samples until
+    `RESET POWER`. The SOP did not cause this.
+- **Limitations:** regeneration is not limited; the latch needs a manual reset.
+- **Remaining:** demonstrate a real reduction by chaining runs to lower SOC (20).
+
+**23. Charge SOP / high-SOC regeneration limit — Missing**
+- Regeneration is limited only when the simulated pack is full.
+
+**24. Temperature-dependent SOP — Missing**
+- Needs a measured temperature (16).
+
+### Analysis and user interface
+
+**25. Offline run analysis**
+- **Purpose:** analyze a recorded run.
+  - Power profile and current tracking.
+  - Sensing consistency and KCL residual.
+  - SOC/SOP and limiter cause, vehicle data and data quality.
+  - Run-to-run continuity classes.
+- **Outputs:** CSV, `summary.json`, `report.md` and PNG figures.
+- **Files:** `bench/battery/analyze_bench_run.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested (synthetic runs).
+- **Hardware:** run on all 2026-11-25 logs, with cross-checks against `raw.log`, the live SOC,
+  `esp32/data.csv` and the firmware counters.
+- **Limitations:** without readback, ESP32-vs-setpoint is a consistency check only.
+
+**26. Live data layer**
+- **Purpose:** follows `esp32/raw.log`, `control.jsonl` and `telemetry/received.jsonl` read-only
+  from a separate process. It gives one state in which every value is labelled measured, mock,
+  commanded, simulated, computed, estimate or not available, with age and stale flag, plus bounded
+  histories.
+- **Files:** `bench/battery/bench_live.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested with a mock log producer, plus a chunked replay of all 2026-11-25 runs.
+- **Hardware:** not yet followed a live hardware run.
+- **Limitations:** ages need the reader on the bench PC.
+
+**27. Main Battery Dashboard (GUI page 1)**
+- **Purpose:** the main monitoring screen for the final demonstration.
+  - Large numbers for SOC, available propulsion, cell voltage and current.
+  - Status chips for bench, ESP32, TORCS limiter and propulsion.
+  - SOP, cell power, temperature, vehicle values and pedals.
+  - Plots of current, voltage, SOC and propulsion fraction.
+- **How it runs:** as a separate, read-only Tk process on top of the live data layer (26).
+- **Files:** `bench/battery/bench_dashboard.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+  - The display model is tested without Tk.
+  - The Tk app is tested with a hidden window: run change, close, a 240 s memory run.
+  - A chunked replay of the 2026-11-25 14:50 run shows the `FAULT_STALE` block and then full
+    propulsion.
+- **Hardware:** not yet used beside a live hardware run.
+- **Limitations:**
+  - Needs to run on the bench PC.
+  - Sized for 1600×900 or larger.
+  - A single page.
+
+**28. Math/Validation GUI (GUI page 2)**
+- **Purpose:** live engineering validation in the dashboard app, as a tab or its own window
+  (`--page2-window`):
+  - current tracking with steady/transient split and delay;
+  - power scaling stages (gain, clamp, saturation, slew);
+  - ESP32 sensing and KCL residual, CH1 vs setpoint;
+  - SOC/SOP with `OCV CHECK` points, SOP constraints, and SOP-vs-limiter limiting.
+- **How it works:** the metrics are computed incrementally by `bench_validation.py` from the one
+  log reader, with the offline-analysis definitions.
+- **Files:** `bench/battery/bench_validation.py`, `bench/battery/bench_dashboard.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+  - Metrics agree with `analyze_bench_run.py` on synthetic runs and on all 2026-11-25 runs: exact,
+    or within half a 0.5 mA histogram bin for P95 and medians.
+  - Tk tests cover the shared reader, two windows and closing.
+- **Hardware:** not yet used beside a live hardware run.
+- **Limitations:**
+  - Metrics cover the data read since the dashboard attached, unless `--from-start` is used. Page 2
+    shows the scope: FULL RUN, FULL RUN (READING HISTORY) or PARTIAL RUN.
+  - No instrument readback, so ESP32-vs-command is not instrument accuracy.
+
+**29. Existing `LiveDisplay`**
+- **Purpose:** Tk dashboard for the BK8500/mock workflows (`--dashboard`).
+- **Files:** `aps380_torcs_starter/live_display.py`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested.
+- **Hardware:** not connected to the ESP32 battery bench. It shows the cell V/I/T as NOT CONNECTED.
+
+**30. BK8500 driver and BK8500-only live path**
+- **Files:** `bench/bk8500/`.
+- **Status:** Implemented.
+- **Tests:** Mock Tested (110 tests).
+- **Hardware:**
+  - The driver ran on hardware in ~1 Hz replay tests (`bench/bk8500/LOW_CURRENT_LIVE_LAB.md`).
+  - Through the battery bench it ran at 38400 baud and 20 Hz on 2026-11-25.
+  - The BK8500-only live TORCS path was not run on hardware.
+
+**31. BK8500 / PSU readback logging — Missing**
+- The battery bench does not record instrument readback, so ESP32 accuracy cannot be claimed
+  against the instruments.
+
+**32. Automatic OCV-based SOC correction — Not implemented by design**
+- The OCV reference is not accurate enough to correct the Coulomb count. `OCV CHECK` records the
+  comparison instead.
+
+## Related documents
+
+- `docs/esp32-battery-bench.md`: bench operation, limitations, SOC/OCV, continuity, analysis.
+- `docs/dashboard.md`: existing `LiveDisplay`.
+- `docs/vehicle-power-limiting.md`, `docs/rint-sop.md`, `docs/cell-soc.md`: models and limits.
+- `docs/tesla-experiment.md`: vehicle setup.
