@@ -33,7 +33,7 @@ re-run in this period.
 | 4 | Reverse gear | **Missing** | – | – |
 | 5 | TORCS live telemetry (UDP 50 Hz) and report | Implemented | Yes | Yes (11/25) |
 | 6 | Driver inputs (G29, keyboard, AI) | Implemented | Yes | G29 yes (11/25) |
-| 7 | TORCS HUD overlay | Implemented, needs fixes | Yes | Shown in 11/25 runs |
+| 7 | TORCS HUD overlay (compact) | Implemented | Yes | Old HUD shown in 11/25 runs; compact HUD mock only |
 | 8 | Vehicle power to cell current scaling and demand gain | Implemented | Yes | Yes (11/25, gain 4.5) |
 | 9 | Battery bench state machine and software safety checks | Implemented | Yes | Partly |
 | 10 | Bench manual mode (`SET`) | Implemented | Yes | Yes |
@@ -135,18 +135,35 @@ re-run in this period.
 - **Remaining:** none.
 
 **7. TORCS HUD overlay**
-- **Purpose:** in-game text with speed, pedals, pack and motor values, and the cell current target.
+- **Purpose:** compact in-game box with driving essentials only:
+  - the link state;
+  - speed, and motor power labelled DRIVE / REGEN / COAST;
+  - accelerator and brake pedal positions;
+  - a pointer to the host dashboard.
+
+  Battery and bench details are on the dashboard Pages 1 and 2 (items 26–28).
 - **Files:** `external/.../ssggraph/grboard.cpp`, `aps380_hud.h`; `aps380_torcs_starter/driver_feedback.py`.
-- **Status:** Implemented, but some text is wrong for the battery bench.
-- **Tests:** `scripts/tests/hud_feedback_test.cpp`, driver-feedback tests.
+- **Status:** Implemented. Simplified on 2026-11-29: the box has at most 4 lines and sits at the top
+  centre, clear of the TORCS track map.
+- **Removed from the HUD:**
+  - the static texts "Visual feedback only; no power derating." and "Physical cell V / I / T: NOT
+    CONNECTED";
+  - the prototype cell request, bounds, "Limit use" and limit alerts (pre-gain, −2/+1 A; not the
+    bench values);
+  - pack, energy, stream-statistics and damage lines.
+- **Unchanged:** the `APS380HUD2` packet and the Python encoder. The packet still carries the
+  removed fields for compatibility; the render acknowledgement reports alarm level 0.
+- **Stale data:** values are shown only while LIVE; otherwise "No live data; values hidden."
+- **Tests:** `scripts/tests/hud_feedback_test.cpp` (46 checks: parser and overlay text),
+  driver-feedback tests.
+- **Verified:** a mock keyboard drive in graphical TORCS (no bench hardware) with screenshots:
+  - LIVE with DRIVE and REGEN;
+  - STALE after the receiver stopped;
+  - no overlap with the TORCS track map or race messages.
 - **Limitations:**
-  - It always prints "Visual feedback only; no power derating." and "Physical cell V / I / T: NOT
-    CONNECTED".
-  - The cell request, bounds, "Limit use" and limit alerts use the TORCS current before the bench
-    gain and the prototype bounds (−2/+1 A), not the bench values (×4.5, −5/+1 A).
-  - It shows no measured SOC, SOP, propulsion fraction, limiter state or gear.
-- **Remaining:** correct the text (minimum). Optionally extend the HUD packet with bench values.
-  Both need a TORCS rebuild.
+  - The HUD shows no propulsion-limiter state (for example FAULT_STALE). The driver must look at
+    the dashboard (Page 1 PROPULSION / TORCS LIMITER).
+  - Not yet seen with the hardware bench or the G29 setup.
 
 ### Power scaling and bench control
 
@@ -356,6 +373,18 @@ re-run in this period.
   - Needs to run on the bench PC.
   - Sized for 1600×900 or larger.
   - A single page.
+- **Future improvements (found in the 2026-11-29 HUD review; not implemented):**
+  - **Simulated Tesla pack vs measured cell, side by side.** Label one column SIMULATED (Tesla
+    pack power, voltage, current, SOC) and the other MEASURED (ESP32 cell).
+    - The data is already logged: `pack_power_W`, `pack_voltage_V`, `pack_current_A` and `soc` are
+      in `telemetry/received.jsonl` and in the live buffer.
+    - The snapshot has `pack_power_kW` and `pack_soc_simulated`; pack voltage and current still
+      need to be added to it.
+  - **Explicit DRIVE / REGEN / COAST state** next to the signed motor power.
+  - **Cumulative regenerated and discharged energy.**
+    - `charge_Wh` and `discharge_Wh` are in `received.jsonl`, but not yet in the live buffer
+      fields.
+  - Motor rpm: in the snapshot but not shown.
 
 **28. Math/Validation GUI (GUI page 2)**
 - **Purpose:** live engineering validation in the dashboard app, as a tab or its own window

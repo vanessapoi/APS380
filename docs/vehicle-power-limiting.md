@@ -1,6 +1,6 @@
 # Mock vehicle propulsion availability
 
-The previous `driver_feedback.py` / HUD protocol displays current-limit alerts;
+The previous `driver_feedback.py` / HUD protocol carries current-limit alerts (no longer drawn in-game);
 it does not command motor limits. The BK8500 branch-current clamp also does not
 limit TORCS propulsion. This opt-in demonstration adds that separate capability.
 It does not implement physical battery SOP, a validated OCV-SOC limit or hardware

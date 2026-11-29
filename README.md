@@ -22,7 +22,7 @@ For the separate opt-in PSU–eLoad Battery Bias mock mode, qualified independen
 mock sensing and source-aware isolation tests, see [Battery Bias Mode](docs/battery-bias.md).
 Physical Battery Bias operation remains disabled; the existing PSU-only workflow is unchanged.
 
-For native real-time telemetry, fixed cell scaling, the in-game metrics HUD and current-limit warnings, optional desktop monitor and paced AI/manual G29 trials, see [live TORCS setup and timing validation](docs/torcs-live.md). The live pipeline remains mock-only; separate physical eLoad bench tests are documented below.
+For native real-time telemetry, fixed cell scaling, the compact in-game driving HUD, the optional desktop monitor (cell current target and bounds) and paced AI/manual G29 trials, see [live TORCS setup and timing validation](docs/torcs-live.md). The live pipeline remains mock-only; separate physical eLoad bench tests are documented below.
 
 For the experimental native Apple Silicon build, see [Mac TORCS setup](docs/torcs-macos.md).
 The main menu opens, a console Tesla-reference AI course passed its protocol gates, and optional live telemetry feeds a side-by-side demand dashboard. Wheel support and physical closed-loop integration remain unvalidated.

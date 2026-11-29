@@ -32,6 +32,35 @@ inline bool parse(const char *packet,unsigned long gamePid,Frame &out) {
         next.value[16]<0 || next.value[17]<0 || next.value[23]<0) return false;
     out=next;return true;
 }
+inline const char *statusName(int status) {
+    static const char *names[]={"WAITING","LIVE","STALE","INVALID","ENDED","GAP"};
+    return status>=0 && status<=5?names[status]:"INVALID";
+}
+/* Text of the compact in-game overlay: driving essentials only. Battery SOC/SOP, cell V/I/T,
+ * current tracking and bench state belong to the host dashboard (bench_dashboard.py). The V2
+ * frame still carries the prototype cell request/bounds/alarm for other tools; they are not
+ * drawn because they are not the bench limits. Values are hidden unless the frame is LIVE. */
+struct Overlay {
+    static const int MAX_LINES=4;
+    int count;
+    char line[MAX_LINES][96];
+};
+inline Overlay overlay(int status,bool hasFrame,const double *v) {
+    Overlay o;o.count=0;
+    snprintf(o.line[o.count++],sizeof(o.line[0]),"APS380 SIM EV | %s",statusName(status));
+    if (!hasFrame) {
+        snprintf(o.line[o.count++],sizeof(o.line[0]),"Start the live Python receiver.");
+    } else if (status==1) {
+        const double kw=v[11];
+        snprintf(o.line[o.count++],sizeof(o.line[0]),"Speed %5.1f km/h   Motor %+6.1f kW  %s",v[4],kw,
+                 kw>.05?"DRIVE":(kw<-.05?"REGEN":"COAST"));
+        snprintf(o.line[o.count++],sizeof(o.line[0]),"Accel %3.0f%%  Brake %3.0f%%",v[5],v[6]);
+    } else {
+        snprintf(o.line[o.count++],sizeof(o.line[0]),"No live data; values hidden.");
+    }
+    snprintf(o.line[o.count++],sizeof(o.line[0]),"Battery details: host dashboard");
+    return o;
+}
 #if defined(WIN32) || defined(__APPLE__) || defined(__unix__)
 struct Receiver {
     aps380_platform::Socket channel;

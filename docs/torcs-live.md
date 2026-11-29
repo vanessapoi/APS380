@@ -43,7 +43,16 @@ For an independently launched simulator, use `--mode listen --port 50001`; enabl
 
 ## In-game metrics and warnings
 
-The HUD shows speed, pedals, native pack power/voltage/current/simulated SOC and net energy, motor power/torque/RPM, fixed-scale requested and clipped cell current, directional bounds, utilization, excess current, nominal cell basis, fixed scaling factor, stream age/rate/errors, damage and collisions. Cell voltage/current/temperature are not measured: the displayed cell basis and demand are model quantities.
+The in-game HUD is a compact box at the top centre with driving essentials only:
+
+- the link state (LIVE, WAITING, STALE, INVALID, ENDED or GAP);
+- speed, and motor power labelled DRIVE, REGEN or COAST;
+- accelerator and brake pedal positions;
+- a pointer to the host dashboard.
+
+Values are shown only while the feedback is LIVE; otherwise the HUD says "No live data; values hidden." instead of showing last-known values. Battery and bench details are not drawn in-game. That includes SOC/SOP, cell voltage/current/temperature, the cell current request, current limits, tracking and power scaling. They are on the host dashboard: `bench/battery/bench_dashboard.py` for the ESP32 battery bench, or the desktop display for this tool.
+
+The `APS380HUD2` packet is unchanged and still carries the fixed-scale cell request, prototype bounds, utilization and alarm level for compatibility. The HUD no longer draws the prototype limit alerts or bounds, because they are not the battery-bench limits. Its render acknowledgement therefore reports alarm level 0.
 
 Warnings compare **unclipped, fixed-scale cell demand** against the configured bound for its direction. Negative CELL demand uses the discharge bound; positive CELL demand uses the charge bound. Raw native PACK telemetry retains positive draw. Amber starts at 90% utilization. Demand above a bound produces a red banner, red screen border and faint steady red tint while preserving the road view. The banner identifies discharge or regenerative charging. A one-second minimum visual hold prevents flicker; the numeric values continue updating. These thresholds are display policy, not additional battery ratings.
 
@@ -103,6 +112,6 @@ Tests cover packet validation, signs/limits, fixed scaling, rejected-state immut
 
 The standalone Windows publisher checks can be built with Visual Studio MSBuild using `scripts/tests/live_publisher_test.vcxproj` (Release/x64), then run from `.local/live-tests/live_publisher_test.exe`. They exercise the actual header used by the simulator, including delivery, escaping, disabled mode, no receiver and optional pacing.
 
-The native HUD parser checks use `scripts/tests/hud_feedback_test.vcxproj` (Release/x64) and `.local/hud-tests/hud_feedback_test.exe`. Python feedback tests cover directional warnings, asymmetric/zero bounds, visual hold, unclipped versus clipped values, stale/reset behavior and actual UDP registration/render acknowledgements. Reports include `visual_hud_feedback` counts; acknowledgements establish that drawing code ran, not that an operator noticed the warning.
+The native HUD checks use `scripts/tests/hud_feedback_test.vcxproj` (Release/x64) and `.local/hud-tests/hud_feedback_test.exe`. They cover the parser and the overlay text: no static cell, derating or prototype-limit text, and values hidden unless LIVE. Python feedback tests cover directional warnings, asymmetric/zero bounds, visual hold, unclipped versus clipped values, stale/reset behavior and actual UDP registration/render acknowledgements. Reports include `visual_hud_feedback` counts; acknowledgements establish that drawing code ran, not that an operator noticed the warning.
 
-This implements simulator-to-PC monitoring and scaling, not the complete physical battery loop. PSU/eLoad drivers, measured cell acquisition, physical current tracking, validated SOC/SOP, independent protection and external TORCS power derating remain separate work. The UI labels simulated pack SOC and shows physical-cell measurements as not connected.
+This implements simulator-to-PC monitoring and scaling, not the complete physical battery loop. PSU/eLoad drivers, measured cell acquisition, physical current tracking, validated SOC/SOP, independent protection and external TORCS power derating remain separate work. The desktop display of this tool labels simulated pack SOC and shows physical-cell measurements as not connected.

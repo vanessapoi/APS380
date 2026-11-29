@@ -138,8 +138,9 @@ Read these before any hardware run.
    - See "SOC initialization and OCV CHECK" below for how the initial SOC is labelled and how
      it can be compared with an OCV reading during a run.
 9. **TORCS power limiter latch.** The native limiter latches `FAULT_STALE` after 500 ms
-   without feedback. In the bench console, `RESET POWER` re-arms it. The in-game HUD text
-   "no power derating" is stale and wrong when `--propulsion-feedback` is used.
+   without feedback. In the bench console, `RESET POWER` re-arms it. The compact in-game HUD
+   does not show the limiter state; Page 1 of `bench_dashboard.py` does. The old HUD text
+   "no power derating" was removed on 2026-11-29.
 10. **Current resolution.** The 5 mΩ channels resolve 8 mA per LSB; offsets of 1–2 LSB
     were seen at zero current.
 11. **Firmware alarm thresholds were set by the software side.** The team and the firmware
@@ -745,5 +746,4 @@ Outputs go to `.local/battery-bench/<timestamp>/` and `.local/esp32-sessions/<ti
 - In `ESP32_STALE`, drive the e-load to a safe value instead of holding the last setpoint
   (limitation 3), and correct the console message.
 - Trigger the firmware current and voltage alarms on hardware. Add a firmware sequence number or boot ID.
-- Fix the stale TORCS HUD text.
 - Confirm the firmware thresholds with the firmware owner.
