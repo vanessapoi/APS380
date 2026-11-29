@@ -395,7 +395,7 @@ Each `summary.json` adds:
 | Finding | Basis |
 |---|---|
 | Steady-state tracking (request held for 1 s): MAE 4–9 mA, bias −3 to −7 mA in every run | measured vs commanded |
-| Whole-run RMSE 0.27–0.91 A, max error up to ~5 A. The cause is transients: the e-load slews at 5 A/s. At the TORCS top speed (~225 km/h) the motor power toggles between 0 and 202 kW, so the request toggles between 0 and −4.15 A faster than the e-load can follow | measured vs commanded |
+| Whole-run RMSE 0.27–0.91 A, max error up to ~5 A. The cause is transients: the e-load slews at 5 A/s. At the TORCS top speed (~225 km/h) the motor power toggles between 0 and 202 kW, so the request toggles between 0 and −4.15 A faster than the e-load can follow. In the 15:13 run those 21 s were 3 % of the samples but 45 % of the squared error. Since 2026-11-29 the EV model tapers propulsion below top speed (see `docs/tesla-experiment.md`); not yet run on hardware | measured vs commanded |
 | Estimated lag between request and measured cell current: 0.20–0.25 s | estimate |
 | ESP32 CH1 vs commanded e-load setpoint (steady): slope 0.992–0.996, offset +8 to +12 mA. No BK8500 readback was recorded, so this is consistency only | measured vs commanded |
 | KCL residual: median within ±4 mA, p95 4–14 mA. Pre-arm readings CH1 +8, CH2 −6, CH3 −16 mA | computed |

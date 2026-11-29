@@ -74,9 +74,14 @@ re-run in this period.
   every 2026-11-25 run.
 - **Limitations:**
   - Reduced-order model, not calibrated to a real vehicle.
-  - Propulsion switches off at `maxSpeed`, so at top speed (~225 km/h) the motor power toggles
-    between 0 and 202 kW, and the cell request with it.
-- **Remaining:** optional smoothing of the top-speed cut-off (native change and TORCS rebuild).
+  - **Top speed:** since 2026-11-29 propulsion tapers linearly over the last 1 m/s below
+    `maxSpeed` (`max speed taper mps`), so the 0 ↔ 202 kW switching of the 2026-11-25 runs no
+    longer occurs. In a kernel simulation the car settles at about 222.7 km/h instead of
+    chattering at 225 km/h.
+  - **Evidence:** the taper is checked by C++ unit tests and by TORCS AI runs with a 10 m/s test
+    limit. It has not yet been used in a hardware bench run, and no G29 run has reached top
+    speed with it.
+- **Remaining:** a bench run at top speed with the taper.
 
 **2. Lift-off regenerative braking**
 - **Purpose:** negative motor torque when the accelerator is released.

@@ -10,6 +10,10 @@ struct EvParameters {
     double maxTorque, maxPower, maxRegenPower, regenTorque;
     double driveEfficiency, regenEfficiency, auxiliaryPower;
     double capacityWh, voltage, maxSpeed, neutralPedal;
+    // Width (m/s) of the band below maxSpeed in which propulsion torque falls linearly to zero.
+    // 0 keeps the original hard cut at maxSpeed, which made the motor switch fully on and off
+    // every few physics steps at top speed.
+    double maxSpeedTaper = 0.0;
 };
 struct EvStep { double torque, shaftPower, packPower, energyWh; };
 inline EvStep electricStep(const EvParameters &p, double energyWh,
@@ -22,6 +26,10 @@ inline EvStep electricStep(const EvParameters &p, double energyWh,
     const double available = (std::min)(p.maxTorque, p.maxPower / (std::max)(w, 1.0));
     if (engaged && energyWh > 0.0 && throttle > p.neutralPedal && brake <= 0.05 && speed < p.maxSpeed) {
         torque = available * (throttle-p.neutralPedal)/(1.0-p.neutralPedal);
+        // Top-speed taper: full torque up to maxSpeed - maxSpeedTaper, then linear to 0 at maxSpeed
+        // (the hard cut above still applies). Shaft and pack power follow from this torque.
+        if (p.maxSpeedTaper > 0.0)
+            torque *= (std::min)(1.0, (p.maxSpeed - speed) / p.maxSpeedTaper);
         // Opt-in external availability scales propulsion, not pedal inputs or
         // negative shaft work when rolling backwards. Regeneration is unchanged.
         if (omega >= 0.0)

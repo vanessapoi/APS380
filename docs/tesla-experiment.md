@@ -51,6 +51,29 @@ combustion cars retain the original engine path. The experimental EV uses:
   pedal actuates friction brakes. This is an explicit simplified control law,
   not Tesla's actual firmware or a claim to reproduce its pedal calibration.
 - A brake override that prevents positive motor torque with significant brake.
+- A top-speed limit with a linear taper. Propulsion torque is unchanged up to
+  `max speed mps − max speed taper mps`. It then falls linearly to zero at `max speed mps`
+  (62.5 m/s, 225 km/h); above that it is cut, as before.
+  - **Default:** `max speed taper mps` is 1.0 m/s when the car XML does not set it. 0 restores the
+    original hard cut.
+  - **Why:** the hard cut alone switched full power on and off every few physics steps at top
+    speed. The native telemetry samples instantaneous values, so it showed 0 ↔ 202 kW and made
+    the battery-bench current request alternate between 0 and −4.15 A (2026-11-25).
+  - **Effect:** with the taper the car settles where the tapered drive force equals the road
+    load. In a kernel simulation with the 2026-11-25 road load that is about 61.86 m/s
+    (222.7 km/h) at about 129 kW, with no on/off switching. On a track, the top speed reached
+    also depends on grade and the road load of that track.
+  - **Applies to:** propulsion torque only. Shaft and pack power, energy and the cell current
+    request follow from it. The external propulsion fraction still multiplies the result.
+    Regeneration, braking and energy accounting are unchanged.
+  - **Verified so far:**
+    - C++ unit tests, including a closed-loop kernel simulation at 62.5 m/s.
+    - TORCS AI drives with a 10 m/s test limit: no on/off chatter; with the key absent the result
+      equals an explicit 1.0.
+    - Unchanged TORCS AI drives below the band: identical row for row.
+    - `scripts/validate_vehicle_power.py`.
+  - **Not yet verified:** a TORCS drive that actually reaches 225 km/h with the taper, and
+    battery-bench current tracking at top speed.
 - Physics-step electrical energy integration, pack depletion/full-charge
   bounds, and signed shaft work for a vehicle rolling backwards.
 

@@ -119,6 +119,8 @@ SimEngineConfig(tCar *car)
 		p.capacityWh = GfParmGetNum(hdle, "Electric Powertrain", "capacity Wh", NULL, 50000);
 		p.voltage = GfParmGetNum(hdle, "Electric Powertrain", "nominal voltage V", NULL, 355);
 		p.maxSpeed = GfParmGetNum(hdle, "Electric Powertrain", "max speed mps", NULL, 62.5);
+		// Linear propulsion taper below max speed (0 = original hard cut).
+		p.maxSpeedTaper = GfParmGetNum(hdle, "Electric Powertrain", "max speed taper mps", NULL, 1.0);
 		p.neutralPedal = GfParmGetNum(hdle, "Electric Powertrain", "neutral pedal", NULL, .05f);
 		engine.evEnergyWh = p.capacityWh * GfParmGetNum(hdle, "Electric Powertrain", "initial SOC", NULL, .8);
 		engine.evLastLogTime = -1.0;
