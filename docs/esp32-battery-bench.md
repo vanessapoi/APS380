@@ -55,7 +55,7 @@ Legend:
 | Bench fault `CELL_UNDERVOLTAGE` (bench window 3.0 V) | Tested (HW) | 2026-11-25 15:33 session: tripped at 3.00 V under −4.15 A; ended `OFF` |
 | Bench faults: KCL, over-current, PSU, e-load comm error | Completed (mock / unit tests only) | Not triggered on hardware |
 | E-load I/O retry + `ELOAD_COMM_ERROR` → `SAFE_HOLD` | Completed (unit tests) | Added after a real `ProtocolError` crash on 2026-11-25; not re-triggered on hardware since |
-| Measured-SOC → Rint SOP → TORCS propulsion limit (`--propulsion-feedback`) | Experimental | Ran on hardware at ~39 % SOC, where the limit stays at 100 %. The low-SOC power reduction itself has only been shown in mock/unit tests |
+| Measured-SOC → Rint SOP → TORCS propulsion limit (`--propulsion-feedback`) | Experimental | Ran on hardware from a declared 38.6 % CC-SOC. In the 15:13 run the CC-SOC fell to ~31 % and the SOP request dropped to 0.996 (24 % of samples), so only the onset of the reduction was reached on hardware. Larger reductions have only been shown in mock/unit tests. In the 14:50 run, propulsion was cut to 0 for ~20 % of RUNNING samples by the `FAULT_STALE` latch, not by SOP (see "Offline run analysis") |
 | Session config records feedback/initial-SOC options | Completed (unit/mock tests) | `config.json` stores gain, stale window, `propulsion_feedback`, SOC init method and value (marked `rest_qualified: false`), SOP config path, parameters and policy |
 | Initial SOC qualification (`asserted` / `approximate` / `unqualified`) | Completed (unit/mock tests) | Recorded in `config.json`; an initial OCV is never `qualified` (rest current and temperature are not observed) |
 | `OCV CHECK` (CC-SOC vs OCV-SOC, %p, record only) | Completed (unit/mock tests + offline replay) | Not yet used on hardware; see "SOC initialization and OCV CHECK" |
@@ -63,12 +63,13 @@ Legend:
 | Live `control.jsonl` (append + flush per event) | Completed (unit/mock tests) | Can be followed during a run; a write error falls back to a full rewrite at exit. Not yet run on hardware |
 | Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
 | TORCS telemetry report in feedback runs | Fixed (unit tests + offline replay) | `live_profile.csv` now uses every key seen in any row (first-row order kept, new keys appended, missing cells empty). Runs 2026-11-25 14:50 and 15:33 had been truncated (307 and 27,440 rows missing, no `timing_report.md`/`live_profile.png`); regenerating from their complete `received.jsonl` restores all rows. Their saved files in `.local/` were not rewritten |
+| Offline run analysis (`analyze_bench_run.py`) | Completed (unit tests + offline run on the 2026-11-25 logs) | CSV, `summary.json`, `report.md` and PNG per run; every metric labelled measured / commanded / simulated / computed / estimate / not available |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
 
 ### Mock vs hardware evidence
 
 - **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  84 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  99 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -308,6 +309,87 @@ These effects cannot be separated with the 2026-11-25 data. Doing so would need:
 - a cell-specific OCV and capacity characterization.
 
 No automatic SOC correction is applied. The SOC calculation, OCV curve and capacity are unchanged.
+
+## Offline run analysis
+
+`bench/battery/analyze_bench_run.py` analyzes recorded run folders offline. It never opens a port.
+The input files are only read, and every output goes to a separate folder.
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/analyze_bench_run.py              # every run under .local/battery-bench
+& .\.venv-bench\Scripts\python.exe -B bench/battery/analyze_bench_run.py <run folder> --output-dir <folder> [--no-plots]
+```
+
+**Inputs:**
+- `config.json`, `control.jsonl` (cycles, commands, events);
+- `esp32/raw.log` (parsed with `esp32_monitor.parse_line`) and `esp32/summary.json`;
+- `telemetry/received.jsonl`.
+
+Older runs lack some `config.json` fields. The tool then infers the value and labels it as
+inferred, for example the feedback setting from `measured_soc` in the telemetry.
+
+**Time alignment:**
+- All host timestamps are the same `perf_counter` clock, so they are joined directly.
+- The 10 Hz grid is the bench cycles, one per ESP32 sample.
+- The latest 20 Hz command and the latest 50 Hz telemetry are joined "as of" each cycle, with their
+  ages kept.
+- A command older than 0.2 s, or telemetry older than 0.5 s, counts as missing.
+
+**Quantities kept apart:**
+- **TORCS pre-gain cell current:** telemetry `cell_current_unclamped_A`.
+- **Gain-applied demand:** `demand_raw_A`.
+- **Requested:** `request_A`, after the stage clamp.
+- **Applied:** PSU current minus the e-load setpoint sent, i.e. after the e-load clamp and slew.
+- **Measured:** ESP32 CH3.
+
+The gain is checked as the median of `demand_raw_A` / pre-gain current.
+
+**Outputs per run** (default `.local/battery-analysis/<run>/`):
+
+| File | Content |
+|---|---|
+| `timeline.csv` | 10 Hz aligned grid: ESP32 channels, KCL residual, command and telemetry fields with ages and fresh flags, replayed CC-SOC |
+| `commands.csv` | Every command with the matched pre-gain TORCS current and gain ratio |
+| `tracking_metrics.csv` | MAE, RMSE, max, p95 and bias for measured − requested, measured − applied, applied − requested. Split into all, steady request (held within 50 mA for 1 s), propulsion, regen, near zero, and unclamped |
+| `rest_points.csv` | Live `OCV_CHECK` events and offline checks at the end of each connected rest (record only) |
+| `events.csv` | Bench events and ESP32 firmware events |
+| `summary.json` | All metrics with a `basis`, input file hashes, settings (recorded or inferred), assumptions and limitations |
+| `report.md` | One-page summary table |
+| `*.png` | Power profile, current tracking, sensing/KCL, SOC/SOP/fraction, vehicle |
+
+`runs_overview.csv` / `.json` compares runs:
+- **`config_group`:** runs with the same device, demand, gain, limits and feedback setting.
+- **`same_initial_soc_as_previous_run`:** flags a run that restarted from the same declared SOC.
+
+**Reused code:**
+- `error_metrics` (`bench/bk8500/analyze_session.py`);
+- `kcl_error`, `Sample` and `load_ocv_reference` (`battery_bench.py`);
+- `MeasuredSocObserver` (`battery_feedback.py`);
+- `RestTracker` and `ocv_check` (`ocv_check.py`);
+- `phase_summary` (`aps380_torcs_starter/validate_ev_drive.py`).
+
+**Checks on the 2026-11-25 logs (offline):**
+- **ESP32 data:** every bench cycle matched its `raw.log` line by `t_ms`, with the same CH3 value and sign.
+- **KCL sign:** the logged `kcl_error_A` equals −residual exactly.
+- **Gain:** median gain ratio 4.500.
+- **SOC replay:** the replayed CC-SOC equals the live `measured_soc` (maximum difference 0.0 %p).
+- **Firmware counters:** the firmware Ah counters agree with the bench integration within 0.3 %.
+- **Independent integration:** the 15:13 run's net charge is −264.2 mAh, against −264.3 mAh from
+  `esp32/data.csv`.
+
+**Findings from the 2026-11-25 logs** (6 driven runs; 14:32 has no cycles):
+
+| Finding | Basis |
+|---|---|
+| Steady-state tracking (request held for 1 s): MAE 4–9 mA, bias −3 to −7 mA in every run | measured vs commanded |
+| Whole-run RMSE 0.27–0.91 A, max error up to ~5 A. The cause is transients: the e-load slews at 5 A/s. At the TORCS top speed (~225 km/h) the motor power toggles between 0 and 202 kW, so the request toggles between 0 and −4.15 A faster than the e-load can follow | measured vs commanded |
+| Estimated lag between request and measured cell current: 0.20–0.25 s | estimate |
+| ESP32 CH1 vs commanded e-load setpoint (steady): slope 0.992–0.996, offset +8 to +12 mA. No BK8500 readback was recorded, so this is consistency only | measured vs commanded |
+| KCL residual: median within ±4 mA, p95 4–14 mA. Pre-arm readings CH1 +8, CH2 −6, CH3 −16 mA | computed |
+| E-load saturation in 15:03 (17 % of RUNNING) and 15:33 (8 %): with the PSU at 0.91–0.95 A, a +1 A charge request cannot be reached with the e-load at 0 A | commanded |
+| 14:50: the limiter was in `FAULT_STALE` for 20 % of RUNNING samples, so propulsion was 0 until reset. This was not caused by SOP | commanded |
+| 15:13: SOP request fell to 0.996 below ~32.5 % CC-SOC | estimate |
+| Each feedback run restarted from the same declared 38.6 % (3.70 V) although the cell had been discharged. The 15:33 run started 7.6 %p above the previous run's final CC-SOC. Absolute SOC values are therefore not comparable across runs. | computed |
 
 ## Running
 
