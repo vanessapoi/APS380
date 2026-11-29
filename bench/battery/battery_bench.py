@@ -43,6 +43,7 @@ import math
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -199,6 +200,7 @@ class BenchController:
         self.cell_connected = False
         self.disconnect_probe = 0   # >0 while verifying an operator DISCONNECTED claim
         self.events = []
+        self.event_sink = None      # optional callable(event): live log writer (JsonlEventSink)
         # Fast command path (decoupled from the 2 Hz ESP32 safety path)
         self.demand_fn = None       # callable -> requested cell A (charging-positive) or None
         self.demand_hold = False    # operator NEUTRAL in TORCS mode
@@ -321,7 +323,7 @@ class BenchController:
             self._command(new)
         self.last_command = dict(target=round(target, 4), achievable_cell_A=round(achievable, 4),
                                  saturated=saturated, demand_raw_A=None if raw is None else round(raw, 4))
-        self.events.append({'host_s': round(now, 4), 'event': 'cmd', 'request_A': round(request, 4),
+        self._append({'host_s': round(now, 4), 'event': 'cmd', 'request_A': round(request, 4),
                             'demand_raw_A': self.last_command['demand_raw_A'],
                             'setpoint_A': round(self.setpoint_A, 4), 'psu_meas_A': self.psu_meas})
 
@@ -425,11 +427,17 @@ class BenchController:
                 self._enter_safe_hold(['ELOAD_COMM_ERROR'], 'fault')
             return False
 
+    def _append(self, event):
+        """Keep every event in memory and hand it to the live log writer, if one is attached."""
+        self.events.append(event)
+        if self.event_sink is not None:
+            self.event_sink(event)
+
     def _event(self, name, **fields):
-        self.events.append({'host_s': round(self.clock(), 4), 'event': name, **fields})
+        self._append({'host_s': round(self.clock(), 4), 'event': name, **fields})
 
     def _record(self, sample, faults, **extra):
-        self.events.append({'host_s': round(self.clock(), 4), 'event': 'cycle', 'state': self.state,
+        self._append({'host_s': round(self.clock(), 4), 'event': 'cycle', 'state': self.state,
                             't_ms': sample.t_ms, 'i_eload': sample.i_eload, 'i_psu': sample.i_psu,
                             'i_cell': sample.i_cell, 'v_cell': sample.v_cell, 'esp32_state': sample.state,
                             'request_A': self.request_A, 'setpoint_A': round(self.setpoint_A, 4),
@@ -445,6 +453,86 @@ class BenchController:
             return base + ' (no ESP32 sample yet)'
         return (f'{base} | cell {s.i_cell:+.3f} A (target {self.request_A:+.3f}) V {s.v_cell:.3f} | '
                 f'PSU {s.i_psu:.3f} A | e-load meas {s.i_eload:.3f} A set {self.setpoint_A:.3f} A | ESP32 {s.state}')
+
+
+class JsonlEventSink:
+    """Writes controller events to control.jsonl as they happen (one JSON line, flushed each time).
+
+    The file can be followed during a run (for example by a live dashboard). A write error never
+    reaches the control loop: it is reported once, live writing stops, and finish() rewrites the
+    complete log from the controller's in-memory event list at exit.
+    """
+
+    def __init__(self, path, log=print):
+        self.path, self.log = Path(path), log
+        self.written = 0
+        self.error = None
+        self.fh = open(self.path, 'w', encoding='utf-8')
+
+    def __call__(self, event):
+        if self.fh is None:
+            return
+        try:
+            self.fh.write(json.dumps(event) + '\n')
+            self.fh.flush()
+            self.written += 1
+        except Exception as exc:  # disk full, file locked, unserializable value, ...
+            self.error = repr(exc)
+            self.log(f'WARNING: live control.jsonl write failed ({exc!r}). Events are kept in memory '
+                     'and the complete file is written at exit.')
+            self._close()
+
+    def _close(self):
+        if self.fh is not None:
+            try:
+                self.fh.close()
+            except Exception:
+                pass
+            self.fh = None
+
+    def finish(self, events):
+        """Close the live file. Returns 'live', or 'rewritten' if live writing had failed."""
+        if self.error is None and self.fh is not None:
+            self._close()
+            return 'live'
+        self._close()
+        with open(self.path, 'w', encoding='utf-8') as fh:
+            for event in events:
+                fh.write(json.dumps(event) + '\n')
+        return 'rewritten'
+
+
+def soc_init_record(args, initial_soc, reference_path):
+    """How the initial SOC was obtained, for config.json. No rest qualification is applied."""
+    if args.initial_soc is not None:
+        method, source = 'operator_asserted_soc', {'initial_soc_argument': args.initial_soc}
+    else:
+        method = 'ocv_lookup_single_voltage'
+        source = {'initial_ocv_V': args.initial_ocv_V, 'ocv_reference': str(reference_path)}
+    return {'method': method, 'initial_soc': initial_soc, **source, 'rest_qualified': False,
+            'note': ('Estimate only: no rest time, rest current or temperature check was made '
+                     '(cell_soc.RestEvidence is not applied by the bench).')}
+
+
+def bench_config(args, feedback_info=None):
+    """Contents of config.json: everything needed to interpret and reproduce a run."""
+    return {
+        'device': args.device, 'limits': dataclasses.asdict(args.limits), 'esp32_port': args.esp32_port,
+        'eload_port': args.eload_port, 'eload_baud': args.eload_baud, 'command_hz': args.command_hz,
+        'demand': args.demand, 'torcs': args.torcs if args.demand == 'torcs' else None,
+        'keyboard_profile': args.keyboard_profile, 'demand_gain': args.demand_gain,
+        'demand_stale_s': args.demand_stale_s, 'cell_positive': args.cell_positive,
+        'propulsion_feedback': bool(args.propulsion_feedback),
+        'feedback': feedback_info,   # None unless --propulsion-feedback
+        'control_log': {'file': 'control.jsonl', 'mode': 'live_append_flush_per_event'},
+    }
+
+
+def shutdown_error(ctrl, stage, exc, log=print):
+    """Report a cleanup error on the console and in control.jsonl; never raise."""
+    detail = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log(f'{stage} error: {exc!r}')
+    ctrl._event('SHUTDOWN_ERROR', stage=stage, error=repr(exc), traceback=detail)
 
 
 # ------------------------------------------------------------------ devices
@@ -718,26 +806,28 @@ def run(args):
             return Sample.from_row(row, args.cell_positive)
 
     ctrl = BenchController(load, args.limits)
-    observer = feedback = None
+    observer = feedback = feedback_info = None
     if args.propulsion_feedback:
         import battery_feedback as bf
         from vehicle_power_limit import PowerFeedback
-        params = bf.load_sop_parameters(args.sop_config or bf.DEFAULT_SOP_CONFIG)
+        from cell_soc import DEFAULT_REFERENCE as ocv_reference_path
+        sop_path = Path(args.sop_config or bf.DEFAULT_SOP_CONFIG)
+        params = bf.load_sop_parameters(sop_path)
         initial = (args.initial_soc if args.initial_soc is not None
                    else bf.load_reference().soc_from_ocv(args.initial_ocv_V))
         observer = bf.MeasuredSocObserver(params.capacity_Ah, initial,
                                           stale_s=max(0.5, args.limits.esp32_stale_s))
         policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state)
         feedback = PowerFeedback(policy)
+        feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path),
+                         'sop_config': str(sop_path), 'sop_parameters': dataclasses.asdict(params),
+                         'policy': policy.describe(), 'observer_stale_s': observer.stale_s}
         print(f'Propulsion feedback ON: initial SOC {initial:.3f}, gain {args.demand_gain:g}, '
               f'SOP max {params.maximum_discharge_A} A / floor {params.minimum_voltage_V} V / R0 {params.r0_ohm} ohm')
     if args.demand == 'torcs':
         receiver, child, ctrl.demand_fn = start_torcs(args, out, feedback)
-    (out / 'config.json').write_text(json.dumps({
-        'device': args.device, 'limits': dataclasses.asdict(args.limits), 'esp32_port': args.esp32_port,
-        'eload_port': args.eload_port, 'eload_baud': args.eload_baud, 'command_hz': args.command_hz,
-        'demand': args.demand, 'torcs': args.torcs if args.demand == 'torcs' else None,
-        'demand_gain': args.demand_gain}, indent=2), encoding='utf-8')
+    (out / 'config.json').write_text(json.dumps(bench_config(args, feedback_info), indent=2), encoding='utf-8')
+    sink = ctrl.event_sink = JsonlEventSink(out / 'control.jsonl')
     print(f'Battery bench ({args.device.upper()}, demand={args.demand}, {args.command_hz:g} Hz commands, '
           f'slew {args.limits.slew_A_per_s:g} A/s). Output: {out}')
     print(f'Stage limits: charge <= {args.limits.charge_max_A} A, discharge <= {args.limits.discharge_max_A} A, '
@@ -842,29 +932,33 @@ def run(args):
             if ctrl.state == 'OFF' and interrupts:
                 break
     finally:
-        with open(out / 'control.jsonl', 'w', encoding='utf-8') as fh:
-            for event in ctrl.events:
-                fh.write(json.dumps(event) + '\n')
-        if session is not None:
-            session.stop_event.set()
-            session.finish()
-        if receiver is not None:
-            try:
-                if feedback is not None:
-                    feedback.request_stop()  # command zero propulsion before closing
-                    time.sleep(0.3)
-                receiver.begin_shutdown()
-                if child is not None and child.poll() is None:
-                    child.terminate()
-                    child.wait(timeout=10)
-                receiver.close()
-            except Exception as exc:  # never block the e-load warning/cleanup below
-                print(f'TORCS receiver shutdown error: {exc!r}')
-        if ctrl.state not in ('DISARMED', 'OFF'):
-            print(f'WARNING: exiting in {ctrl.state}. The e-load keeps its last setpoint '
-                  f'({ctrl.setpoint_A:.3f} A). Switch the PSU off, then the e-load input off by hand.')
-        load.close()
-        print(f'Saved control.jsonl in {out}')
+        try:
+            if session is not None:
+                session.stop_event.set()
+                session.finish()
+            if receiver is not None:
+                stage = 'TORCS receiver shutdown'
+                try:
+                    if feedback is not None:
+                        feedback.request_stop()  # command zero propulsion before closing
+                        time.sleep(0.3)
+                    receiver.begin_shutdown()
+                    if child is not None and child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=10)
+                    # close() also writes telemetry/live_profile.csv, timing_report.* and live_profile.png
+                    stage = 'TORCS receiver close / telemetry report'
+                    receiver.close()
+                except Exception as exc:  # never block the e-load warning/cleanup below
+                    shutdown_error(ctrl, stage, exc)
+            if ctrl.state not in ('DISARMED', 'OFF'):
+                print(f'WARNING: exiting in {ctrl.state}. The e-load keeps its last setpoint '
+                      f'({ctrl.setpoint_A:.3f} A). Switch the PSU off, then the e-load input off by hand.')
+            load.close()
+        finally:
+            mode = sink.finish(ctrl.events)
+            note = ' (rewritten at exit after a live write error)' if mode == 'rewritten' else ''
+            print(f'Saved control.jsonl in {out}{note}')
     return 0
 
 

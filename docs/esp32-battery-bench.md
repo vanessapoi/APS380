@@ -56,13 +56,15 @@ Legend:
 | Bench faults: KCL, over-current, PSU, e-load comm error | Completed (mock / unit tests only) | Not triggered on hardware |
 | E-load I/O retry + `ELOAD_COMM_ERROR` → `SAFE_HOLD` | Completed (unit tests) | Added after a real `ProtocolError` crash on 2026-11-25; not re-triggered on hardware since |
 | Measured-SOC → Rint SOP → TORCS propulsion limit (`--propulsion-feedback`) | Experimental | Ran on hardware at ~39 % SOC, where the limit stays at 100 %. The low-SOC power reduction itself has only been shown in mock/unit tests |
-| Session config records feedback/initial-SOC options | Incomplete | `config.json` does not yet store `--propulsion-feedback`, `--initial-soc` or `--initial-ocv-V` |
+| Session config records feedback/initial-SOC options | Completed (unit/mock tests) | `config.json` stores gain, stale window, `propulsion_feedback`, SOC init method and value (marked `rest_qualified: false`), SOP config path, parameters and policy |
+| Live `control.jsonl` (append + flush per event) | Completed (unit/mock tests) | Can be followed during a run; a write error falls back to a full rewrite at exit. Not yet run on hardware |
+| Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
 
 ### Mock vs hardware evidence
 
 - **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  48 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  58 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -181,7 +183,6 @@ Outputs go to `.local/battery-bench/<timestamp>/` and `.local/esp32-sessions/<ti
 - Fix the RTD wiring and re-enable `ENABLE_RTD`. Add a temperature check to the bench.
 - In `ESP32_STALE`, drive the e-load to a safe value instead of holding the last setpoint
   (limitation 3), and correct the console message.
-- Record the feedback and initial-SOC options in `config.json`.
 - Trigger the firmware current and voltage alarms on hardware. Add a firmware sequence number or boot ID.
 - Fix the stale TORCS HUD text.
 - Confirm the firmware thresholds with the firmware owner.

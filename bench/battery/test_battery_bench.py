@@ -1,8 +1,13 @@
 """Offline tests for the battery bench controller; no serial port is opened."""
 import io
+import json
 import math
+import tempfile
+import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
 
 import battery_bench as b
 
@@ -420,6 +425,190 @@ class CliTests(unittest.TestCase):
         self.bad(['--charge-max-A', '1.1'])
         self.bad(['--v-min', '2.5'])
         self.assertEqual(b.parse_args(['--discharge-max-A', '5', '--eload-max-A', '6']).limits.eload_max_A, 6.0)
+
+
+class BrokenFile:
+    """Stands in for a log file whose writes fail (disk full, file locked)."""
+
+    def write(self, _text):
+        raise OSError('disk full')
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def read_jsonl(path):
+    with open(path, encoding='utf-8') as fh:
+        return [json.loads(line) for line in fh]
+
+
+class LiveControlLogTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / 'control.jsonl'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_events_are_on_disk_while_running(self):
+        rig = Rig()
+        sink = rig.ctrl.event_sink = b.JsonlEventSink(self.path, log=rig.log.append)
+        rig.running()
+        rig.ctrl.set_cell(-0.25)
+        rig.tick(3)
+        on_disk = read_jsonl(self.path)          # read before finish(): the file is followed live
+        self.assertEqual(on_disk, rig.ctrl.events)
+        self.assertEqual(sink.written, len(rig.ctrl.events))
+        kinds = {e['event'] for e in on_disk}
+        self.assertTrue({'cycle', 'cmd', 'ARMED', 'CELL_CONNECTED', 'RUNNING', 'REQUEST'} <= kinds)
+        sink.finish(rig.ctrl.events)
+
+    def test_finish_does_not_duplicate_events(self):
+        rig = Rig()
+        sink = rig.ctrl.event_sink = b.JsonlEventSink(self.path)
+        rig.running()
+        rig.ctrl.stop()
+        rig.tick(2)
+        self.assertEqual(sink.finish(rig.ctrl.events), 'live')
+        self.assertEqual(read_jsonl(self.path), rig.ctrl.events)
+
+    def test_write_failure_never_reaches_control_and_is_rewritten_at_exit(self):
+        rig = Rig()
+        sink = rig.ctrl.event_sink = b.JsonlEventSink(self.path, log=rig.log.append)
+        rig.armed()
+        sink.fh.close()
+        sink.fh = BrokenFile()
+        rig.bench.cell_connected = True
+        rig.ctrl.connected()
+        rig.tick(4)                               # control continues normally
+        self.assertEqual(rig.ctrl.state, 'RUNNING')
+        self.assertIn('disk full', sink.error)
+        self.assertEqual(sum('live control.jsonl write failed' in m for m in rig.log), 1)
+        self.assertEqual(sink.finish(rig.ctrl.events), 'rewritten')
+        self.assertEqual(read_jsonl(self.path), rig.ctrl.events)
+
+    def test_logging_does_not_change_commands(self):
+        def scenario(with_sink):
+            rig = Rig()
+            if with_sink:
+                rig.ctrl.event_sink = b.JsonlEventSink(self.path)
+            rig.running()
+            rig.ctrl.set_cell(0.25)
+            rig.tick(4)
+            rig.ctrl.stop()
+            rig.tick(3)
+            if with_sink:
+                rig.ctrl.event_sink.finish(rig.ctrl.events)
+            return rig.bench.commands, rig.ctrl.state, rig.ctrl.events
+
+        self.assertEqual(scenario(False), scenario(True))
+
+
+class ConfigRecordTests(unittest.TestCase):
+    def test_config_without_feedback(self):
+        args = b.parse_args(['--demand', 'torcs', '--demand-gain', '4.5', '--command-hz', '20'])
+        cfg = b.bench_config(args)
+        self.assertEqual((cfg['demand_gain'], cfg['demand_stale_s'], cfg['command_hz']), (4.5, 0.5, 20.0))
+        self.assertIs(cfg['propulsion_feedback'], False)
+        self.assertIsNone(cfg['feedback'])
+        self.assertEqual(cfg['control_log']['mode'], 'live_append_flush_per_event')
+        self.assertEqual(cfg['limits']['discharge_max_A'], 0.5)
+        json.dumps(cfg)  # serializable
+
+    def test_soc_init_from_ocv_is_marked_unqualified(self):
+        args = b.parse_args(['--demand', 'torcs', '--propulsion-feedback', '--initial-ocv-V', '3.70'])
+        rec = b.soc_init_record(args, 0.386, Path('profiles/eve_35v_ocv_candidate.json'))
+        self.assertEqual(rec['method'], 'ocv_lookup_single_voltage')
+        self.assertEqual((rec['initial_ocv_V'], rec['initial_soc']), (3.70, 0.386))
+        self.assertIn('eve_35v_ocv_candidate.json', rec['ocv_reference'])
+        self.assertIs(rec['rest_qualified'], False)
+        self.assertIn('no rest time', rec['note'])
+
+    def test_soc_init_operator_asserted(self):
+        args = b.parse_args(['--demand', 'torcs', '--propulsion-feedback', '--initial-soc', '0.13'])
+        rec = b.soc_init_record(args, 0.13, Path('unused.json'))
+        self.assertEqual((rec['method'], rec['initial_soc_argument']), ('operator_asserted_soc', 0.13))
+        self.assertNotIn('initial_ocv_V', rec)
+        self.assertIs(rec['rest_qualified'], False)
+
+
+class ShutdownErrorTests(unittest.TestCase):
+    def test_error_is_logged_with_traceback(self):
+        rig = Rig()
+        try:
+            raise ValueError("dict contains fields not in fieldnames: 'sop_waiting_for_measurement'")
+        except ValueError as exc:
+            b.shutdown_error(rig.ctrl, 'TORCS receiver close / telemetry report', exc, log=rig.log.append)
+        event = rig.ctrl.events[-1]
+        self.assertEqual(event['event'], 'SHUTDOWN_ERROR')
+        self.assertEqual(event['stage'], 'TORCS receiver close / telemetry report')
+        self.assertIn('sop_waiting_for_measurement', event['error'])
+        self.assertIn('Traceback', event['traceback'])
+        self.assertTrue(any('telemetry report error' in m for m in rig.log))
+
+
+class FakeReceiver:
+    """Replaces the TORCS receiver in run(); its close() fails like the real report writer did."""
+
+    def begin_shutdown(self):
+        pass
+
+    def close(self):
+        raise ValueError("dict contains fields not in fieldnames: 'sop_waiting_for_measurement'")
+
+
+class MockRunOutputTests(unittest.TestCase):
+    """End-to-end run() in mock mode (no ports, no TORCS process): output files only."""
+
+    def run_bench(self, argv):
+        def operator(_prompt=''):
+            time.sleep(0.3)   # let a few mock samples arrive, then quit from DISARMED
+            return 'QUIT'
+
+        fake_torcs = lambda args, out, feedback=None: (FakeReceiver(), None, lambda: None)  # noqa: E731
+        with mock.patch('builtins.input', operator), mock.patch.object(b, 'start_torcs', fake_torcs), \
+                redirect_stdout(io.StringIO()) as console:
+            self.assertEqual(b.main(argv + ['--output-dir', self.out]), 0)
+        return console.getvalue()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_feedback_run_records_config_and_report_error(self):
+        console = self.run_bench(['--demand', 'torcs', '--demand-gain', '4.5', '--propulsion-feedback',
+                                  '--initial-ocv-V', '3.70'])
+        cfg = json.loads((Path(self.out) / 'config.json').read_text(encoding='utf-8'))
+        self.assertIs(cfg['propulsion_feedback'], True)
+        self.assertEqual(cfg['demand_gain'], 4.5)
+        fb = cfg['feedback']
+        self.assertEqual(fb['soc_init']['method'], 'ocv_lookup_single_voltage')
+        self.assertAlmostEqual(fb['soc_init']['initial_soc'], 0.386, places=2)
+        self.assertIs(fb['soc_init']['rest_qualified'], False)
+        self.assertTrue(fb['sop_config'].endswith('rint_sop_bench.json'))
+        self.assertEqual(fb['sop_parameters']['minimum_voltage_V'], 3.0)
+        self.assertEqual(fb['policy']['demand_gain'], 4.5)
+        events = read_jsonl(Path(self.out) / 'control.jsonl')
+        errors = [e for e in events if e['event'] == 'SHUTDOWN_ERROR']
+        self.assertEqual(len(errors), 1)
+        self.assertIn('sop_waiting_for_measurement', errors[0]['error'])
+        self.assertIn('telemetry report error', console)
+        self.assertIn('Saved control.jsonl', console)
+
+    def test_manual_run_writes_live_log(self):
+        self.run_bench([])
+        cfg = json.loads((Path(self.out) / 'config.json').read_text(encoding='utf-8'))
+        self.assertIs(cfg['propulsion_feedback'], False)
+        self.assertIsNone(cfg['feedback'])
+        events = read_jsonl(Path(self.out) / 'control.jsonl')
+        self.assertTrue(events and all(e['event'] == 'cycle' for e in events))
+        self.assertTrue(all(e['state'] == 'DISARMED' for e in events))
 
 
 if __name__ == '__main__':
