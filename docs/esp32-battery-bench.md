@@ -63,13 +63,14 @@ Legend:
 | Live `control.jsonl` (append + flush per event) | Completed (unit/mock tests) | Can be followed during a run; a write error falls back to a full rewrite at exit. Not yet run on hardware |
 | Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
 | TORCS telemetry report in feedback runs | Fixed (unit tests + offline replay) | `live_profile.csv` now uses every key seen in any row (first-row order kept, new keys appended, missing cells empty). Runs 2026-11-25 14:50 and 15:33 had been truncated (307 and 27,440 rows missing, no `timing_report.md`/`live_profile.png`); regenerating from their complete `received.jsonl` restores all rows. Their saved files in `.local/` were not rewritten |
+| `SOC_FINAL` at shutdown and `--continue-from` (run-to-run SOC continuity) | Completed (unit tests + mock multi-run chains) | Full-precision final CC-SOC, carried with provenance; refuses missing/damaged/incompatible/out-of-order/skipped runs. Not yet used on hardware; see "Run-to-run SOC continuity" |
 | Offline run analysis (`analyze_bench_run.py`) | Completed (unit tests + offline run on the 2026-11-25 logs) | CSV, `summary.json`, `report.md` and PNG per run; every metric labelled measured / commanded / simulated / computed / estimate / not available |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
 
 ### Mock vs hardware evidence
 
 - **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  99 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  116 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -359,7 +360,16 @@ The gain is checked as the median of `demand_raw_A` / pre-gain current.
 
 `runs_overview.csv` / `.json` compares runs:
 - **`config_group`:** runs with the same device, demand, gain, limits and feedback setting.
+- **`continuity`:** the SOC class of each run start (see "Run-to-run SOC continuity").
+- **`continuity_note`:** explains the class.
 - **`same_initial_soc_as_previous_run`:** flags a run that restarted from the same declared SOC.
+- **`final_soc`:** `SOC_FINAL` when recorded, else the offline replay end. `final_soc_source` says which.
+- **`unobserved_since_previous_run_s`:** time between runs. Start and end times are recorded for new
+  runs and approximated from folder timestamps for older ones.
+
+Each `summary.json` adds:
+- **`soc_sop.soc_final`:** the recorded value and its difference from the replay end.
+- **Wall-clock start and end** of the run, with their basis (recorded or approximate).
 
 **Reused code:**
 - `error_metrics` (`bench/bk8500/analyze_session.py`);
@@ -389,7 +399,106 @@ The gain is checked as the median of `demand_raw_A` / pre-gain current.
 | E-load saturation in 15:03 (17 % of RUNNING) and 15:33 (8 %): with the PSU at 0.91–0.95 A, a +1 A charge request cannot be reached with the e-load at 0 A | commanded |
 | 14:50: the limiter was in `FAULT_STALE` for 20 % of RUNNING samples, so propulsion was 0 until reset. This was not caused by SOP | commanded |
 | 15:13: SOP request fell to 0.996 below ~32.5 % CC-SOC | estimate |
-| Each feedback run restarted from the same declared 38.6 % (3.70 V) although the cell had been discharged. The 15:33 run started 7.6 %p above the previous run's final CC-SOC. Absolute SOC values are therefore not comparable across runs. | computed |
+| Each feedback run restarted from the same declared 38.6 % (3.70 V) although the cell had been discharged. The 15:33 run started 7.6 %p above the previous run's final CC-SOC. Absolute SOC values are therefore not comparable across runs. Continuity classes: 14:50 `START`, after three runs without CC used the cell (−76 mAh in total); 15:03, 15:13 and 15:33 `REDECLARED` | computed |
+
+## Run-to-run SOC continuity
+
+A final driving test spans several bench runs. The Coulomb-counted SOC only continues across
+them if each run starts where the previous one ended.
+
+**`SOC_FINAL` (written at shutdown):**
+- **When:** every `--propulsion-feedback` run writes one `SOC_FINAL` event to `control.jsonl`. It
+  happens after the devices are closed and before the log is saved, so no sample can follow it.
+- **Contents:**
+  - the final CC-SOC at full float precision (never a rounded display value);
+  - the last sample's `t_ms` and wall time, and the end wall time;
+  - the bench state at exit;
+  - the initial SOC, its method and qualification, and the chain origin;
+  - capacity, SOP parameters, OCV reference id, device;
+  - the observer counters.
+- **Console:** prints the value and the next command, e.g.
+  `Next run: --continue-from "<run folder>" (same as --initial-soc 0.3100012345)`.
+- **No valid value:** with no observer, no integrated sample, or a non-finite SOC, the bench writes
+  `SOC_FINAL_UNAVAILABLE` with the reason instead of a value. A run without propulsion feedback
+  writes neither. For example, a run quit with the PSU off and no cell attached sees only 0 V and
+  has no valid sample. Such a run did not use the cell, so continue from the run before it.
+- **Which value:** the observer changes only on a valid ESP32 sample, so the recorded SOC is the
+  value after the last valid sample. Its time is `last_sample_wall_time`.
+- **Exit states:** every normal exit ends in OFF or DISARMED, because `QUIT` is only accepted there.
+  - OFF after STOP and PSU off.
+  - OFF after STOP and a confirmed `DISCONNECTED` probe.
+  - OFF after a fault stop and PSU off.
+  - DISARMED if the bench was never armed.
+  
+  A forced exit (second Ctrl+C) or a crash outside these states is recorded with
+  `exit_clean: false`. The e-load may still hold its setpoint then.
+- **Errors:** an error while writing the record is logged as `SHUTDOWN_ERROR` (stage `SOC_FINAL`).
+  It does not stop the shutdown or the saving of `control.jsonl`.
+
+**`--continue-from <previous run folder>`** starts the next run from that `SOC_FINAL`:
+- It is mutually exclusive with `--initial-soc` and `--initial-ocv-V`, and needs `--propulsion-feedback`.
+- `config.json` records:
+  - `feedback.soc_init.method = carried_from_previous_run` and `qualification = carried`;
+  - the previous run name, folder, `control.jsonl` path and SHA-256;
+  - the previous final SOC and end time;
+  - the unobserved interval;
+  - the inherited chain origin (the run where the chain was first anchored, with its method);
+  - the warnings.
+- Every run now also records `started_wall_time` in `config.json`.
+- All checks run before any port or output file is opened. **The bench refuses to start when:**
+  - **Missing or unusable record:**
+    - the folder or its `control.jsonl` is missing;
+    - a line is not valid JSON;
+    - there is no `SOC_FINAL`, or there are several;
+    - ESP32 samples follow `SOC_FINAL`;
+    - the schema is unknown;
+    - the SOC is outside [0, 1];
+    - the end or last-sample time is invalid, or the last sample is after the end.
+  - **Unclean exit:** the previous run exited in a state other than OFF/DISARMED, so current may
+    have kept flowing.
+  - **Incompatible setup:** device, `capacity_Ah` or OCV reference differ. Other SOP parameter
+    differences are only warnings: the SOC carries over, the SOP limit behaves differently.
+  - **Time order:** the previous run ends in the future, or `--continue-from` names the folder of the
+    run being started.
+  - **Skipped run:** another run in the same parent folder started after the previous run ended and
+    connected the cell. This includes a second run continuing from the same run, and continuing
+    from an older run. The error names the run(s) and says whether to continue from the latest
+    one or re-initialize.
+- **Warnings (start allowed):**
+  - Always: the unobserved interval, counted from the previous run's last valid ESP32 sample, not
+    from its program exit. Charge in that time is not recorded, and the SOC is not corrected for it.
+  - Also when:
+    - more than 24 h have passed;
+    - the previous run ran more than 2 s past its last valid sample (link lost or invalid values);
+    - the previous run had ESP32 gaps or reboots;
+    - its SOC hit the 0/1 clamp, so the carried value is a bound;
+    - another run's start time cannot be determined.
+
+**Recommended procedure for a test day:**
+1. Anchor the first run from a measured rest voltage: `--initial-ocv-V <V> --initial-rest-s <s>`.
+2. Start every following run with `--continue-from <previous run folder>`.
+3. Keep every run that touches the cell in feedback mode; a run without CC breaks the chain.
+4. Start the bench before connecting the cell. Leave the cell disconnected between runs.
+5. Use `OCV CHECK` at rests to compare CC-SOC and OCV-SOC (record only).
+
+**Continuity classes in `runs_overview`** (`analyze_bench_run.py`):
+
+| Class | Meaning |
+|---|---|
+| `START` | First run with a CC-SOC; earlier runs without CC that used the cell are listed |
+| `CHAINED` | Starts exactly where the previous CC-SOC run ended: carried from it, or a typed value within 0.05 %p (link not recorded) |
+| `REANCHORED_OCV` | Re-initialized from an OCV reading; the jump is a CC vs OCV disagreement, not an error |
+| `REDECLARED` | Started from a value that does not match the previous final SOC |
+| `BROKEN_CHAIN` | A run without CC used the cell in between, or the carried link skips a run |
+| `NO_SOC` / `NO_DATA` | The run has no CC-SOC, or no ESP32 cycles |
+
+A chain is never shown as verified across a run without a CC-SOC that connected the cell.
+
+**Limits:**
+- Carrying the SOC preserves the Coulomb count, not its accuracy. Offsets and the capacity
+  assumption accumulate along the chain, so `OCV CHECK` comparisons remain necessary.
+- Charge between runs and before the bench starts is unknown.
+- Older runs (before this feature) have no `SOC_FINAL` and cannot be continued.
 
 ## Running
 
@@ -411,6 +520,10 @@ The command used on 2026-11-25 was:
   --propulsion-feedback --initial-ocv-V 3.70 `
   --confirm-psu-1A-vlimit --confirm-fuse-and-operator
 ```
+
+`--initial-ocv-V 3.70` was reused for every run that day, which reset the SOC each time (see
+"Run-to-run SOC continuity"). For later runs on the same cell, replace it with
+`--continue-from <previous run folder>`.
 
 Console commands:
 - Start and stop: `ARM BATTERY`, `CONNECTED`, `STOP`, `DISCONNECTED`, `QUIT`

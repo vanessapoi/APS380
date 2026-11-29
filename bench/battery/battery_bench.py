@@ -526,7 +526,8 @@ def load_ocv_reference():
         raise OcvReferenceError(f'OCV reference {path} could not be loaded ({type(exc).__name__}: {exc})') from exc
 
 
-def soc_init_record(args, initial_soc, reference_path, min_rest_s=60.0, reference_rest_s=3600.0):
+def soc_init_record(args, initial_soc, reference_path, min_rest_s=60.0, reference_rest_s=3600.0,
+                    continuation=None):
     """How the initial SOC was obtained, for config.json.
 
     The bench cannot observe the cell before it is connected, so an initial OCV is never
@@ -535,7 +536,11 @@ def soc_init_record(args, initial_soc, reference_path, min_rest_s=60.0, referenc
       asserted     --initial-soc (not derived from a voltage)
       approximate  --initial-ocv-V with a declared rest of at least min_rest_s
       unqualified  --initial-ocv-V without a declared rest, or a shorter one
+      carried      --continue-from (the previous run's SOC_FINAL; see soc_continuity.py)
     """
+    if continuation is not None:
+        import soc_continuity
+        return soc_continuity.carried_soc_init(continuation)
     if args.initial_soc is not None:
         method, source = 'operator_asserted_soc', {'initial_soc_argument': args.initial_soc}
         qualification = 'asserted'
@@ -567,6 +572,7 @@ def bench_config(args, feedback_info=None):
         'feedback': feedback_info,   # None unless --propulsion-feedback
         'control_log': {'file': 'control.jsonl', 'mode': 'live_append_flush_per_event'},
         'ocv_check_policy': getattr(args, 'ocv_check_policy', None),
+        'started_wall_time': getattr(args, 'started_wall_time', None),   # orders runs for --continue-from
     }
 
 
@@ -575,6 +581,25 @@ def shutdown_error(ctrl, stage, exc, log=print):
     detail = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     log(f'{stage} error: {exc!r}')
     ctrl._event('SHUTDOWN_ERROR', stage=stage, error=repr(exc), traceback=detail)
+
+
+def record_soc_final(ctrl, observer, soc_init, out, device, sop_parameters, ocv_reference_id, log=print):
+    """Write SOC_FINAL (full precision) or SOC_FINAL_UNAVAILABLE at shutdown; called after the devices are closed."""
+    import soc_continuity
+    record, reason = soc_continuity.soc_final_record(
+        observer, soc_init or {}, run_dir=out, device=device, sop_parameters=sop_parameters,
+        ocv_reference_id=ocv_reference_id, bench_state=ctrl.state, now_wall=dt.datetime.now(),
+        now_perf=time.perf_counter())
+    if record is None:
+        ctrl._event('SOC_FINAL_UNAVAILABLE', reason=reason)
+        log(f'No final SOC recorded: {reason}. This run cannot be continued with --continue-from.')
+        return None
+    ctrl._event('SOC_FINAL', **record)
+    log(f"Final CC-SOC {100 * record['soc']:.4f} % (estimate). Next run: --continue-from \"{out}\" "
+        f"(same as --initial-soc {record['soc']!r}).")
+    if not record['exit_clean']:
+        log(f"WARNING: exited in {record['bench_state_at_exit']}; --continue-from will refuse this run.")
+    return record
 
 
 # ------------------------------------------------------------------ devices
@@ -716,6 +741,8 @@ def parse_args(argv=None):
     init = ap.add_mutually_exclusive_group()
     init.add_argument('--initial-soc', type=float, help='Initial cell SOC fraction (0-1), operator-asserted')
     init.add_argument('--initial-ocv-V', type=float, help='Rested cell voltage used as OCV for the initial SOC')
+    init.add_argument('--continue-from', type=Path, metavar='RUN_DIR',
+                      help='Start from the SOC_FINAL of a previous propulsion-feedback run (same cell and settings)')
     ap.add_argument('--initial-rest-s', type=float,
                     help='Operator-declared rest time (s) before the --initial-ocv-V reading; recorded, not verified')
     ap.add_argument('--ocv-min-rest-s', type=float, default=60.0,
@@ -726,12 +753,13 @@ def parse_args(argv=None):
     if args.propulsion_feedback:
         if args.demand != 'torcs':
             ap.error('--propulsion-feedback needs --demand torcs')
-        if args.initial_soc is None and args.initial_ocv_V is None:
-            ap.error('--propulsion-feedback needs --initial-soc or --initial-ocv-V')
+        if args.initial_soc is None and args.initial_ocv_V is None and args.continue_from is None:
+            ap.error('--propulsion-feedback needs --initial-soc, --initial-ocv-V or --continue-from')
         if args.initial_soc is not None and not 0 <= args.initial_soc <= 1:
             ap.error('--initial-soc must be a fraction in [0, 1]')
-    elif args.initial_soc is not None or args.initial_ocv_V is not None or args.sop_config is not None:
-        ap.error('--initial-soc/--initial-ocv-V/--sop-config need --propulsion-feedback')
+    elif (args.initial_soc is not None or args.initial_ocv_V is not None or args.continue_from is not None
+          or args.sop_config is not None):
+        ap.error('--initial-soc/--initial-ocv-V/--continue-from/--sop-config need --propulsion-feedback')
     if args.initial_rest_s is not None:
         if args.initial_ocv_V is None:
             ap.error('--initial-rest-s goes with --initial-ocv-V')
@@ -810,7 +838,11 @@ def start_torcs(args, out, feedback=None):
 
 def run(args):
     import ocv_check                        # standard library only; the OCV curve is loaded only when needed
-    ocv_reference_path = ocv_reference = None
+    start_wall = dt.datetime.now()
+    args.started_wall_time = start_wall.isoformat(timespec='microseconds')
+    stamp = start_wall.strftime('%Y%m%d_%H%M%S')
+    out = args.output_dir or ROOT / '.local' / 'battery-bench' / stamp
+    ocv_reference_path = ocv_reference = continuation = None
     if args.propulsion_feedback:
         # The initial SOC and the SOP model both use the OCV curve: fail before any port or file is opened.
         try:
@@ -819,13 +851,22 @@ def run(args):
         except (OcvReferenceError, ValueError) as exc:
             raise SystemExit(f'ERROR: {exc}\n--propulsion-feedback needs a valid OCV reference; nothing was started.')
         ocv_policy_source = 'ocv_reference'
+        import battery_feedback as bf
+        sop_path = Path(args.sop_config or bf.DEFAULT_SOP_CONFIG)
+        params = bf.load_sop_parameters(sop_path)
+        if args.continue_from is not None:   # validated before any port or file is opened
+            import soc_continuity
+            try:
+                continuation = soc_continuity.load_continuation(
+                    args.continue_from, out, device=args.device, sop_parameters=dataclasses.asdict(params),
+                    ocv_reference_id=ocv_reference.reference_id, now_wall=start_wall)
+            except soc_continuity.ContinuationError as exc:
+                raise SystemExit(f'ERROR: cannot continue from {args.continue_from}: {exc}\nNothing was started.')
     else:
         # Plain run: the default criteria equal the shipped reference values (pinned by a test);
         # the curve itself is loaded on the first OCV CHECK.
         ocv_policy = ocv_check.OcvCheckPolicy(min_rest_s=args.ocv_min_rest_s).validate()
         ocv_policy_source = 'bench_defaults_until_first_ocv_check'
-    stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
-    out = args.output_dir or ROOT / '.local' / 'battery-bench' / stamp
     out.mkdir(parents=True, exist_ok=True)
     session = None
     receiver = child = None
@@ -878,23 +919,29 @@ def run(args):
     rest = ocv_check.RestTracker(ocv_policy)
     observer = feedback = feedback_info = None
     if args.propulsion_feedback:
-        import battery_feedback as bf
         from vehicle_power_limit import PowerFeedback
-        sop_path = Path(args.sop_config or bf.DEFAULT_SOP_CONFIG)
-        params = bf.load_sop_parameters(sop_path)
-        initial = (args.initial_soc if args.initial_soc is not None
-                   else ocv_reference.soc_from_ocv(args.initial_ocv_V))
+        if continuation is not None:
+            initial = continuation['soc']                     # exact float from the previous SOC_FINAL
+        elif args.initial_soc is not None:
+            initial = args.initial_soc
+        else:
+            initial = ocv_reference.soc_from_ocv(args.initial_ocv_V)
         observer = bf.MeasuredSocObserver(params.capacity_Ah, initial,
                                           stale_s=max(0.5, args.limits.esp32_stale_s),
                                           on_event=lambda name, **fields: ctrl._event(name, **fields))
         policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state)
         feedback = PowerFeedback(policy)
         feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path, ocv_policy.min_rest_s,
-                                                     ocv_policy.reference_rest_s),
+                                                     ocv_policy.reference_rest_s, continuation),
                          'sop_config': str(sop_path), 'sop_parameters': dataclasses.asdict(params),
                          'policy': policy.describe(), 'observer_stale_s': observer.stale_s}
         print(f"Initial SOC {100 * initial:.1f} % ({feedback_info['soc_init']['method']}, "
               f"{feedback_info['soc_init']['qualification']}; an estimate, not a measurement).")
+        if continuation is not None:
+            print(f"Continuing from {continuation['previous_run']} (SOC_FINAL {continuation['soc']!r}); "
+                  f"chain origin: {(continuation['chain_origin'] or {}).get('run')}.")
+            for warning in continuation['warnings']:
+                print('WARNING: ' + warning)
         print(f'Propulsion feedback ON: initial SOC {initial:.3f}, gain {args.demand_gain:g}, '
               f'SOP max {params.maximum_discharge_A} A / floor {params.minimum_voltage_V} V / R0 {params.r0_ohm} ohm')
     if args.demand == 'torcs':
@@ -1058,6 +1105,12 @@ def run(args):
                       f'({ctrl.setpoint_A:.3f} A). Switch the PSU off, then the e-load input off by hand.')
             load.close()
         finally:
+            if observer is not None:      # after the devices are closed: no sample can follow SOC_FINAL
+                try:
+                    record_soc_final(ctrl, observer, feedback_info['soc_init'], out, args.device,
+                                     dataclasses.asdict(params), ocv_reference.reference_id)
+                except Exception as exc:  # never block saving control.jsonl
+                    shutdown_error(ctrl, 'SOC_FINAL', exc)
             mode = sink.finish(ctrl.events)
             note = ' (rewritten at exit after a live write error)' if mode == 'rewritten' else ''
             print(f'Saved control.jsonl in {out}{note}')

@@ -45,6 +45,7 @@ for extra in (HERE, HERE.parent / 'esp32', HERE.parent / 'bk8500', ROOT / 'aps38
 import battery_bench as bench                      # noqa: E402  Sample, kcl_error, load_ocv_reference
 import battery_feedback as feedback                # noqa: E402  MeasuredSocObserver, SOP parameters
 import ocv_check                                    # noqa: E402  RestTracker, ocv_check()
+import soc_continuity                               # noqa: E402  SOC_FINAL, run start times
 from analyze_session import error_metrics          # noqa: E402  bench/bk8500 tracking metrics
 from esp32_monitor import ParseError, parse_line   # noqa: E402  ESP32 protocol parser
 from validate_ev_drive import phase_summary        # noqa: E402  TORCS drive phases
@@ -152,6 +153,11 @@ class RunData:
                         if line.strip()] if paths['control'].exists() else [])
         self.cycles = [e for e in self.events if e.get('event') == 'cycle' and e.get('t_ms') is not None]
         self.cmds = [e for e in self.events if e.get('event') == 'cmd']
+        finals = [e for e in self.events if e.get('event') == 'SOC_FINAL']
+        self.soc_final = finals[-1] if finals else None
+        self.soc_final_unavailable = next((e.get('reason') for e in self.events
+                                           if e.get('event') == 'SOC_FINAL_UNAVAILABLE'), None)
+        self.cell_connected = any(e.get('event') == 'CELL_CONNECTED' for e in self.events)
         self.esp32_rows, self.esp32_events, self.esp32_parse_errors = self._read_raw(paths['esp32_raw'])
         self.esp32_summary = (json.loads(paths['esp32_summary'].read_text(encoding='utf-8'))
                               if paths['esp32_summary'].exists() else {})
@@ -228,7 +234,7 @@ def run_settings(run):
                                                    'psu_nominal_A', 'esp32_stale_s')},
                 propulsion_feedback=fb, propulsion_feedback_basis=fb_basis,
                 soc_init=(fb_cfg or {}).get('soc_init'), capacity_Ah=sop_params.get('capacity_Ah'),
-                sop_parameters_basis=sop_basis)
+                sop_parameters_basis=sop_basis, started_wall_time=cfg.get('started_wall_time'))
 
 
 # ------------------------------------------------------------------------------------------ timeline
@@ -618,6 +624,21 @@ def rest_points(run, timeline, settings, replay):
     return points, None
 
 
+def soc_final_section(run, replay):
+    """The SOC_FINAL record written by the bench at shutdown, checked against the offline replay."""
+    final = run.soc_final
+    if final is None:
+        return {'basis': 'not_available',
+                'reason': run.soc_final_unavailable or 'no SOC_FINAL in control.jsonl (no feedback, older bench, or '
+                                                       'abnormal exit)'}
+    return {'basis': 'computed (bench observer at shutdown, full precision)', 'soc': final.get('soc'),
+            'end_wall_time': final.get('end_wall_time'), 'last_sample_wall_time': final.get('last_sample_wall_time'),
+            'exit_clean': final.get('exit_clean'), 'bench_state_at_exit': final.get('bench_state_at_exit'),
+            'chain_origin': final.get('chain_origin'),
+            'replay_end_minus_recorded_pp': (100 * (replay[-1] - final['soc'])
+                                             if replay and finite(final.get('soc')) else None)}
+
+
 def soc_sop(run, timeline, settings):
     replay, initial, basis = replay_soc(run, timeline, settings)
     connected = [r for r in timeline if r['cell_connected']]
@@ -654,6 +675,7 @@ def soc_sop(run, timeline, settings):
         'firmware_counter_cross_check': {
             'basis': 'computed, same sensor (not independent)', 'firmware_net_Ah': fw_net, 'bench_trapz_net_Ah': bench_net,
             'note': 'firmware cell_chg_Ah - cell_dis_Ah change vs bench trapezoid over the same samples'},
+        'soc_final': soc_final_section(run, replay),
         'replay_soc': ({'start': replay[0], 'end': replay[-1], 'min': min(replay), 'max': max(replay)} if replay
                        else {'basis': 'not_available'}),
         'live_vs_replay': live_vs_replay,
@@ -942,6 +964,23 @@ LIMITATIONS = [
 ]
 
 
+def run_wall_times(run, timeline):
+    """Start/end wall-clock times of a run, recorded when available, otherwise approximated."""
+    start, start_basis = soc_continuity.run_start_wall(run.folder)
+    final = run.soc_final
+    if final and final.get('end_wall_time'):
+        end, end_basis = dt.datetime.fromisoformat(final['end_wall_time']), 'recorded (SOC_FINAL end_wall_time)'
+    elif start is not None and timeline:
+        first = min(e['host_s'] for e in run.events if finite(e.get('host_s')))
+        end = start + dt.timedelta(seconds=timeline[-1]['host_s'] - first)
+        end_basis = 'approximate (start + logged duration)'
+    else:
+        end, end_basis = None, 'unknown'
+    return {'start_wall_time': start.isoformat(timespec='microseconds') if start else None,
+            'start_wall_time_basis': start_basis,
+            'end_wall_time': end.isoformat(timespec='microseconds') if end else None, 'end_wall_time_basis': end_basis}
+
+
 def analyze_run(folder, out_root, plots=True):
     run = RunData(folder)
     out = Path(out_root) / run.name
@@ -973,7 +1012,8 @@ def analyze_run(folder, out_root, plots=True):
         time={'first_sample_host_s': timeline[0]['host_s'], 'last_sample_host_s': timeline[-1]['host_s'],
               'duration_s': timeline[-1]['host_s'] - timeline[0]['host_s'],
               'running_s': (running[-1]['host_s'] - running[0]['host_s']) if running else 0.0,
-              'end_reason': next((e for e in reversed(run.events) if e.get('event') == 'SAFE_HOLD'), None)},
+              'end_reason': next((e for e in reversed(run.events) if e.get('event') == 'SAFE_HOLD'), None),
+              **run_wall_times(run, timeline), 'cell_connected': run.cell_connected},
         power_profile=power, current_tracking=tracking, battery_sensing=battery_sensing(run, timeline, flat),
         current_balance=current_balance(run, timeline, flat), soc_sop=soc, vehicle=vehicle(run, flat),
         data_quality=data_quality(run, timeline, flat))
@@ -1053,43 +1093,125 @@ def write_report(out, s):
     (out / 'report.md').write_text('\n'.join(lines), encoding='utf-8')
 
 
+CHAIN_TOLERANCE = 0.0005      # 0.05 %p: a typed --initial-soc that matches the previous final SOC
+
+
+def final_soc(summary):
+    """(final CC-SOC, source): the bench's SOC_FINAL when recorded, else the offline replay end."""
+    soc = summary.get('soc_sop') or {}
+    recorded = _get(soc, 'soc_final', 'soc')
+    if finite(recorded):
+        return recorded, 'SOC_FINAL'
+    end = _get(soc, 'replay_soc', 'end')
+    return (end, 'offline replay') if finite(end) else (None, None)
+
+
+def classify_boundary(soc_init, initial, previous, unaccounted):
+    """Continuity class of a run start against the previous run with a CC-SOC, plus a note."""
+    soc_init = soc_init or {}
+    method = soc_init.get('method')
+    if previous is None:
+        note = 'first run with a Coulomb-counted SOC'
+        if unaccounted:
+            note += '; earlier runs without CC used the cell: ' + ', '.join(unaccounted)
+        return 'START', note
+    gap = initial - previous['final']
+    if method == 'ocv_lookup_single_voltage':
+        return 'REANCHORED_OCV', (f"new OCV anchor ({soc_init.get('qualification')}); the jump of {100 * gap:+.2f} %p "
+                                  'is a CC vs OCV disagreement, not an error of either run')
+    if unaccounted:
+        return 'BROKEN_CHAIN', 'runs without a CC-SOC used the cell in between: ' + ', '.join(unaccounted)
+    if method == soc_continuity.METHOD:
+        if soc_init.get('previous_run') != previous['run']:
+            return 'BROKEN_CHAIN', f"carried from {soc_init.get('previous_run')}, not from {previous['run']}"
+        if abs(gap) > 1e-12:
+            return 'BROKEN_CHAIN', f"carried value differs from {previous['run']} by {100 * gap:+.6f} %p"
+        return 'CHAINED', f"carried from {previous['run']} (SOC_FINAL)"
+    if abs(gap) <= CHAIN_TOLERANCE:
+        return 'CHAINED', (f"value matches {previous['run']} within {100 * CHAIN_TOLERANCE:.2f} %p "
+                           f"(method {method or 'not recorded'}; link not recorded)")
+    return 'REDECLARED', (f"started {100 * gap:+.2f} %p away from {previous['run']}'s final SOC "
+                          f"(method {method or 'not recorded'})")
+
+
 def overview(summaries, out_root):
-    """Compare runs: settings, initial SOC (and whether it was chained from the previous run), key metrics."""
-    rows, previous_end, previous_initial = [], None, None
-    groups = {}
+    """Compare runs: settings, SOC continuity at every run boundary, unobserved time between runs, key metrics.
+
+    Continuity classes:
+      START          first run with a CC-SOC in the list
+      CHAINED        starts exactly where the previous CC-SOC run ended (carried, or a matching typed value)
+      REANCHORED_OCV re-initialized from an OCV reading; the jump is a CC vs OCV disagreement
+      REDECLARED     started from a value that does not match the previous final SOC
+      BROKEN_CHAIN   a run without CC used the cell in between, or the carried link skips a run
+      NO_SOC         this run has no CC-SOC (no propulsion feedback); its charge is not in any chain
+      NO_DATA        no ESP32 cycles
+    """
+    rows, groups = [], {}
+    previous = None          # last run with a final CC-SOC: {'run', 'final', 'initial'}
+    previous_end_wall = None
+    unaccounted = []         # runs without CC that connected the cell since `previous`
     for s in summaries:
         st = s['settings']
         key = json.dumps([st['device'], st['demand'], st['demand_gain'], st['limits'], st['propulsion_feedback']],
                          sort_keys=True)
         group = groups.setdefault(key, f'G{len(groups) + 1}')
         soc = s.get('soc_sop') or {}
-        replay = soc.get('replay_soc') or {}
+        soc_init = st.get('soc_init') or {}
         initial = soc.get('initial_soc')
-        gap_pp = 100 * (initial - previous_end) if finite(initial) and finite(previous_end) else None
-        redeclared = (abs(initial - previous_initial) < 1e-4) if finite(initial) and finite(previous_initial) else None
+        final, final_source = final_soc(s)
+        time = s.get('time') or {}
+        start = time.get('start_wall_time')
+        unobserved = None
+        if start and previous_end_wall:
+            unobserved = (dt.datetime.fromisoformat(start) - dt.datetime.fromisoformat(previous_end_wall)).total_seconds()
+        if s.get('status') != 'OK':
+            continuity, note = 'NO_DATA', 'no ESP32 cycles'
+        elif not finite(initial):
+            continuity, note = 'NO_SOC', 'no Coulomb-counted SOC in this run (no propulsion feedback)'
+            if time.get('cell_connected'):
+                unaccounted.append(f"{s['run']} ({1000 * (soc.get('net_cell_charge_connected_Ah') or 0):+.1f} mAh)")
+                note += '; it used the cell, so a chain through it is not verified'
+        else:
+            continuity, note = classify_boundary(soc_init, initial, previous, unaccounted)
+        gap_pp = 100 * (initial - previous['final']) if previous and finite(initial) else None
+        redeclared = (abs(initial - previous['initial']) < 1e-4 and abs(gap_pp) > 100 * CHAIN_TOLERANCE
+                      if previous and finite(initial) and finite(previous['initial']) else None)
         trk = _get(s, 'current_tracking', 'metrics', 'measured_minus_requested', 'all') or {}
         rows.append(dict(run=s['run'], status=s.get('status'), config_group=group, device=st['device'],
                          demand=st['demand'], demand_gain=st['demand_gain'],
                          charge_max_A=st['limits'].get('charge_max_A'), discharge_max_A=st['limits'].get('discharge_max_A'),
                          eload_max_A=st['limits'].get('eload_max_A'), propulsion_feedback=st['propulsion_feedback'],
+                         soc_init_method=soc_init.get('method'), carried_from=soc_init.get('previous_run'),
                          initial_soc=initial, initial_soc_basis=soc.get('initial_soc_basis'),
-                         previous_run_end_soc=previous_end, initial_minus_previous_end_pp=gap_pp,
-                         same_initial_soc_as_previous_run=redeclared,
-                         running_s=_get(s, 'time', 'running_s'),
+                         final_soc=final, final_soc_source=final_source,
+                         previous_run_end_soc=previous['final'] if previous else None,
+                         initial_minus_previous_end_pp=gap_pp, same_initial_soc_as_previous_run=redeclared,
+                         continuity=continuity, continuity_note=note,
+                         start_wall_time=start, start_wall_time_basis=time.get('start_wall_time_basis'),
+                         end_wall_time=time.get('end_wall_time'), end_wall_time_basis=time.get('end_wall_time_basis'),
+                         unobserved_since_previous_run_s=unobserved, running_s=time.get('running_s'),
                          net_charge_mAh=1000 * soc['net_cell_charge_connected_Ah'] if finite(
                              soc.get('net_cell_charge_connected_Ah')) else None,
                          tracking_MAE_A=trk.get('MAE_A'), tracking_RMSE_A=trk.get('RMSE_A'),
                          tracking_delay_s=_get(s, 'current_tracking', 'delay', 'best_lag_s'),
-                         end_reason=json.dumps(_get(s, 'time', 'end_reason')) if _get(s, 'time', 'end_reason') else ''))
-        if finite(replay.get('end')):
-            previous_end, previous_initial = replay['end'], initial
+                         end_reason=json.dumps(time.get('end_reason')) if time.get('end_reason') else ''))
+        if time.get('end_wall_time'):
+            previous_end_wall = time['end_wall_time']
+        if finite(final) and finite(initial):
+            previous, unaccounted = {'run': s['run'], 'final': final, 'initial': initial}, []
     write_csv(Path(out_root) / 'runs_overview.csv', rows)
     notes = ['config_group: runs with identical device, demand, gain, stage limits and feedback setting.',
-             'initial_minus_previous_end_pp: initial CC-SOC of this run minus the final CC-SOC of the previous '
-             'feedback run. Non-zero means the SOC trace was not carried over between runs.',
+             'continuity: START / CHAINED / REANCHORED_OCV / REDECLARED / BROKEN_CHAIN / NO_SOC / NO_DATA; see '
+             'continuity_note. Only CHAINED means the SOC trace continues; a chain is never verified across a run '
+             'without a CC-SOC that used the cell.',
+             'final_soc: SOC_FINAL recorded by the bench when present, else the offline replay end (final_soc_source).',
+             'initial_minus_previous_end_pp: initial CC-SOC minus the final CC-SOC of the previous run with a CC-SOC.',
              'same_initial_soc_as_previous_run: true means the run started again from the same declared value '
-             '(e.g. --initial-ocv-V 3.70) although the cell had been discharged in between; such runs must not be '
-             'joined into one SOC trace, and their absolute SOC values are not comparable.']
+             '(e.g. --initial-ocv-V 3.70) although the cell had been used in between; such runs must not be joined '
+             'into one SOC trace, and their absolute SOC values are not comparable.',
+             'unobserved_since_previous_run_s: time between the previous run end and this start, when nothing logged '
+             'the cell; charge in that time is unknown and never corrected. Times marked approximate come from '
+             'folder timestamps.']
     (Path(out_root) / 'runs_overview.json').write_text(json.dumps(rounded({'runs': rows, 'notes': notes}), indent=2),
                                                        encoding='utf-8')
     return rows
