@@ -1,0 +1,187 @@
+# ESP32 sensing and supervised single-cell battery bench (work in progress)
+
+Status as of 2026-11-28. This is **development code shared for team review**. It is
+**not** a validated protection system. Nothing here authorizes unsupervised physical
+operation. All hardware evidence below comes from supervised runs on 2026-11-25 with an
+operator at the PSU switch.
+
+| Folder | Content |
+|---|---|
+| [`firmware/esp32/`](../firmware/esp32/README.md) | ESP32 sensing firmware (teammate original + APS380 bench copy), teammate PC logger, provenance |
+| `bench/esp32/` | PC-side ESP32 tools: listen-only monitor, live plot, display-only SOC/SOP |
+| `bench/battery/` | Supervised battery bench: ESP32 sensing + BK8500 e-load + fixed hand-set PSU, manual or TORCS demand, optional SOC/SOP propulsion feedback |
+
+## Relationship to existing code
+
+- **No existing module was modified.** The SOC/SOP (`cell_soc.py`, `cell_sop.py`),
+  Battery Bias (`battery_bias.py`, `bench/bk8500/battery_bias_runner.py`), TORCS
+  (`external/torcs-1.3.10/`, `torcs_live.py`, `live_torcs.py`) and BK8500 code are unchanged.
+  The new code only imports them:
+  - `cell_soc.CoulombCounter`, `cell_soc.load_reference`
+  - `cell_sop.RintEstimator`, `cell_sop.vehicle_mapping`
+  - `vehicle_power_limit.PowerFeedback`
+  - `torcs_live.LiveReceiver`, `instrument_control.LatestDemand`, `live_torcs.prepare_launch_profile`
+  - `bench/bk8500/instrument.BK8500`
+- `bench/battery/battery_bench.py` is a **separate, simpler bench program**. It does **not**
+  use the `BatteryBiasCoordinator`. The unresolved High/Medium findings listed in
+  [Battery Bias Mode](battery-bias.md) still apply to that coordinator and are **not**
+  resolved by this work. The statement there that physical Battery Bias coordinator
+  operation remains disabled is unchanged.
+
+## Feature status
+
+Legend:
+- **Completed**: implemented as intended, with automated tests.
+- **Tested (HW)**: also exercised on the real bench (supervised).
+- **Experimental**: works in the runs listed, but has known gaps or unvalidated assumptions.
+- **Incomplete**: missing, disabled or not yet exercised.
+
+| Feature | Status | Evidence / notes |
+|---|---|---|
+| Firmware: 10 Hz `DATA`, 18 columns, `t_ms` after INA read | Tested (HW) | Monitor sessions: interval exactly 0.100 s, 0 gaps, 0 reboots, 0 malformed lines |
+| Firmware: cell sign + = charging | Tested (HW) | Commanded ±0.25 A read +0.247 / −0.256 A; KCL error ≤ 10 mA |
+| Firmware: bench current limits (WARN/CRIT) | Experimental | Compiled and flashed; not triggered on hardware with this build |
+| Firmware: cell-voltage alarms (UV/OV/not connected) | Experimental | Compiled and flashed; not triggered on hardware |
+| Firmware: temperature (MAX31865 + PT1000) | **Incomplete, disabled** | `ENABLE_RTD = false`; see Limitations |
+| Firmware: SIM mode | Incomplete | Never sent `SIM` to the board |
+| `esp32_monitor.py` listen-only monitor | Completed, Tested (HW) | 9 COM11 sessions (8 s–600 s, up to 1201 rows each) at 2 Hz and 10 Hz; 30 unit tests |
+| `esp32_plot.py` live plot (`--port` or `--follow-log`) | Completed, Tested (HW) | Used live during bench runs; 11 unit tests (with session following) |
+| `esp32_soc.py` display-only SOC/SOP | Experimental | Candidate OCV curve, assumed R0; display only |
+| `PCLogger.py` (teammate, unchanged) | Tested (HW), known issue | 60 s run, 120 rows at 2 Hz; CSV header is 17 columns but rows have 19 fields |
+| Bench manual mode (`SET`) | Tested (HW) | Session 2026-11-25 14:17: neutral −0.005 A, ±0.25 A tracked in 0.1–0.2 s |
+| Bench TORCS mode, G29, gain 4.5, 20 Hz commands | Tested (HW), Experimental | 6 sessions, up to ~19 min; cell −4.152 to +0.952 A; commands every 0.05 s |
+| Bench start/stop sequence, `SAFE_HOLD` → `OFF` | Tested (HW) | Every run ended `SAFE_HOLD` → PSU off → `OFF` |
+| Bench fault `ESP32_STALE` | Tested (HW) | 2026-11-25 15:03 session: tripped `SAFE_HOLD` while at neutral; ended `OFF` |
+| Bench fault `CELL_UNDERVOLTAGE` (bench window 3.0 V) | Tested (HW) | 2026-11-25 15:33 session: tripped at 3.00 V under −4.15 A; ended `OFF` |
+| Bench faults: KCL, over-current, PSU, e-load comm error | Completed (mock / unit tests only) | Not triggered on hardware |
+| E-load I/O retry + `ELOAD_COMM_ERROR` → `SAFE_HOLD` | Completed (unit tests) | Added after a real `ProtocolError` crash on 2026-11-25; not re-triggered on hardware since |
+| Measured-SOC → Rint SOP → TORCS propulsion limit (`--propulsion-feedback`) | Experimental | Ran on hardware at ~39 % SOC, where the limit stays at 100 %. The low-SOC power reduction itself has only been shown in mock/unit tests |
+| Session config records feedback/initial-SOC options | Incomplete | `config.json` does not yet store `--propulsion-feedback`, `--initial-soc` or `--initial-ocv-V` |
+| Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
+
+### Mock vs hardware evidence
+
+- **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
+  48 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  cell and e-load). Passing them does not show physical safety.
+- **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
+  a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
+  The numbers in the table above come from those logs.
+- **Firmware:** compiled with `arduino-cli`. Compiled again without upload for this commit.
+
+## Limitations and unresolved safety issues
+
+Read these before any hardware run.
+
+1. **Temperature protection is off.** The RTD wiring read 0 Ω or open. The firmware has
+   `ENABLE_RTD = false`, so `temp_C`/`rtd_ohm` are `nan` and the firmware raises no
+   temperature alarms. The bench software has no temperature check either. An operator
+   must watch the cell with a thermal camera. Fixing this is deferred.
+2. **The software is not a protection device.** The ESP32 firmware only lights an LED and
+   prints `EVENT` lines; it switches nothing off. The bench reacts in software only.
+   A fuse in the cell path and a person ready to switch the PSU off are required.
+   The CLI enforces this with `--confirm-fuse-and-operator`, but cannot check it.
+3. **ESP32 data loss holds the last e-load setpoint.** When samples stop (`ESP32_STALE`),
+   the bench enters `SAFE_HOLD`, but `_safe_hold()` has no fresh PSU reading to follow. It
+   keeps the **last** e-load setpoint. If that happened during a large discharge (for
+   example −4 A), the cell keeps discharging **with no voltage monitoring** until the
+   operator acts. The console message ("e-load now follows the PSU") is misleading in this
+   case. Switching the PSU off does **not** stop this discharge.
+   - Operator action: switch the e-load input **OFF** at the front panel (press Local
+     first). With the PSU still on, the cell then charges at no more than the PSU's 1 A CC
+     limit and its ≤ 4.18 V voltage limit.
+   - On hardware, the only `ESP32_STALE` so far happened at neutral.
+   - Not fixed yet.
+4. **E-load communication loss.** If the BK8500 stops answering, the bench cannot change
+   the setpoint at all. It enters `SAFE_HOLD` and asks the operator to switch the PSU off,
+   then the e-load input off by hand.
+5. **The PSU is not controlled by software.** If the PSU output is on and the cell is
+   connected before `ARM BATTERY`/`CONNECTED`, the cell charges at the PSU current limit
+   with no software involvement. This happened once on 2026-11-25. Follow the start
+   sequence: cell disconnected, PSU at 1 A CC with a voltage limit ≤ 4.18 V, then `ARM BATTERY`,
+   then connect the cell.
+6. **Charge limit equals the PSU limit.** With a 1 A PSU, an e-load dropout charges the
+   cell at exactly the +1 A test maximum. The firmware cannot tell this apart from a
+   commanded +1 A. Only the bench's e-load reading and KCL check catch it.
+7. **Voltage sag under load.** At about 3.5 V rest, −4.15 A pulled the cell to the 3.0 V
+   bench limit and tripped `CELL_UNDERVOLTAGE`. High-demand driving ends the run early as
+   the cell discharges. This is the protection working, not a fault. Usable SOC at high
+   current is limited.
+8. **SOC/SOP is an estimate, not a measurement.**
+   - The initial SOC comes from one voltage reading (`--initial-ocv-V`) on the candidate
+     OCV curve, or from an operator-asserted `--initial-soc`.
+   - `rint_sop_bench.json` (R0 0.1 Ω, 3.5 Ah, 10 % reserve + 2 % margin, 23–27 °C) holds
+     unvalidated assumptions.
+   - Temperature for the SOP model is assumed, not measured (see item 1).
+   - The low-SOC power reduction starts near 12.4 % SOC. Reaching it on the real cell takes
+     a long discharge, and undervoltage protection may trip first. A demo with
+     `--initial-soc 0.13` is a **declared**, not measured, starting point.
+9. **TORCS power limiter latch.** The native limiter latches `FAULT_STALE` after 500 ms
+   without feedback. In the bench console, `RESET POWER` re-arms it. The in-game HUD text
+   "no power derating" is stale and wrong when `--propulsion-feedback` is used.
+10. **Current resolution.** The 5 mΩ channels resolve 8 mA per LSB; offsets of 1–2 LSB
+    were seen at zero current.
+11. **Firmware alarm thresholds were set by the software side.** The team and the firmware
+    owner still need to confirm them.
+
+The absolute ceilings in `battery_bench.py` (`ABS_ELOAD_MAX_A = 6`, `ABS_CHARGE_MAX_A = 1`,
+`ABS_DISCHARGE_MAX_A = 5`, 2.8–4.2 V, PSU ≤ 1.1 A) cannot be raised from the CLI. The stage
+defaults are tighter (±0.5 A, e-load 2 A, 3.0–4.18 V).
+
+## Running
+
+The default run is mock mode (no ports):
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/battery_bench.py --device mock
+```
+
+Hardware mode refuses to start without explicit ports, both confirmation flags and the
+typed phrase `ARM BATTERY`. Run it only under supervision, following the limitations above.
+The command used on 2026-11-25 was:
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/battery_bench.py --device hardware `
+  --esp32-port COM11 --eload-port COM10 --eload-baud 38400 --command-hz 20 `
+  --demand torcs --torcs g29 --demand-gain 4.5 `
+  --discharge-max-A 5 --charge-max-A 1 --eload-max-A 6 `
+  --propulsion-feedback --initial-ocv-V 3.70 `
+  --confirm-psu-1A-vlimit --confirm-fuse-and-operator
+```
+
+Console commands:
+- Start and stop: `ARM BATTERY`, `CONNECTED`, `STOP`, `DISCONNECTED`, `QUIT`
+- Control: `SET <A>` (manual mode), `NEUTRAL`
+- Info and feedback: `STATUS`, `RESET POWER`
+
+Live plot from the bench log (no serial port opened):
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/esp32/esp32_plot.py --follow-log
+```
+
+Standalone ESP32 check (listen-only; COM10 is refused):
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/esp32/esp32_monitor.py --port COM11 --duration 60
+```
+
+Outputs go to `.local/battery-bench/<timestamp>/` and `.local/esp32-sessions/<timestamp>/`
+(git-ignored).
+
+## Tests
+
+```
+& .\.venv-bench\Scripts\python.exe -B -m unittest discover -s bench/esp32 -p 'test*.py'
+& .\.venv-bench\Scripts\python.exe -B -m unittest discover -s bench/battery -p 'test*.py'
+```
+
+## Next steps (not done)
+
+- Fix the RTD wiring and re-enable `ENABLE_RTD`. Add a temperature check to the bench.
+- In `ESP32_STALE`, drive the e-load to a safe value instead of holding the last setpoint
+  (limitation 3), and correct the console message.
+- Record the feedback and initial-SOC options in `config.json`.
+- Trigger the firmware current and voltage alarms on hardware. Add a firmware sequence number or boot ID.
+- Fix the stale TORCS HUD text.
+- Confirm the firmware thresholds with the firmware owner.

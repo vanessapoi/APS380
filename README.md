@@ -46,3 +46,13 @@ See [BK 8500 bench bring-up](bench/bk8500/README.md) for opt-in USB/TTL checks,
 synthetic and recorded TORCS profile replay, and October 27 measured evidence.
 This is a separate manually powered PSU-to-eLoad test with no battery, not live
 closed-loop battery integration. Hardware is never enabled by default.
+
+## ESP32 sensing and supervised battery bench (work in progress)
+
+See [ESP32 sensing and supervised single-cell battery bench](docs/esp32-battery-bench.md)
+for the ESP32 firmware (`firmware/esp32/`), the PC-side ESP32 tools (`bench/esp32/`) and
+the experimental cell bench (`bench/battery/`). That bench uses a fixed 1 A PSU, the BK8500
+e-load and one 18650 cell, and follows manual or TORCS demand with optional SOC/SOP
+propulsion feedback. It is separate from the Battery Bias coordinator, whose unresolved
+findings remain open. Temperature sensing is currently disabled, and known safety issues are
+listed in that document. It is supervised development code, not a protection system.
