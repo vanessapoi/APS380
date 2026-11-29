@@ -57,6 +57,9 @@ Legend:
 | E-load I/O retry + `ELOAD_COMM_ERROR` → `SAFE_HOLD` | Completed (unit tests) | Added after a real `ProtocolError` crash on 2026-11-25; not re-triggered on hardware since |
 | Measured-SOC → Rint SOP → TORCS propulsion limit (`--propulsion-feedback`) | Experimental | Ran on hardware at ~39 % SOC, where the limit stays at 100 %. The low-SOC power reduction itself has only been shown in mock/unit tests |
 | Session config records feedback/initial-SOC options | Completed (unit/mock tests) | `config.json` stores gain, stale window, `propulsion_feedback`, SOC init method and value (marked `rest_qualified: false`), SOP config path, parameters and policy |
+| Initial SOC qualification (`asserted` / `approximate` / `unqualified`) | Completed (unit/mock tests) | Recorded in `config.json`; an initial OCV is never `qualified` (rest current and temperature are not observed) |
+| `OCV CHECK` (CC-SOC vs OCV-SOC, %p, record only) | Completed (unit/mock tests + offline replay) | Not yet used on hardware; see "SOC initialization and OCV CHECK" |
+| SOC observer audit (missing samples, gap/reboot re-anchors, clamping) | Completed (unit tests) | Counters in the snapshot and `SOC_*` events in `control.jsonl`; SOC values unchanged |
 | Live `control.jsonl` (append + flush per event) | Completed (unit/mock tests) | Can be followed during a run; a write error falls back to a full rewrite at exit. Not yet run on hardware |
 | Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
 | TORCS telemetry report in feedback runs | Fixed (unit tests + offline replay) | `live_profile.csv` now uses every key seen in any row (first-row order kept, new keys appended, missing cells empty). Runs 2026-11-25 14:50 and 15:33 had been truncated (307 and 27,440 rows missing, no `timing_report.md`/`live_profile.png`); regenerating from their complete `received.jsonl` restores all rows. Their saved files in `.local/` were not rewritten |
@@ -65,7 +68,7 @@ Legend:
 ### Mock vs hardware evidence
 
 - **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  58 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+  84 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -116,9 +119,19 @@ Read these before any hardware run.
    - `rint_sop_bench.json` (R0 0.1 Ω, 3.5 Ah, 10 % reserve + 2 % margin, 23–27 °C) holds
      unvalidated assumptions.
    - Temperature for the SOP model is assumed, not measured (see item 1).
-   - The low-SOC power reduction starts near 12.4 % SOC. Reaching it on the real cell takes
-     a long discharge, and undervoltage protection may trip first. A demo with
+   - Where the propulsion limit starts depends on `--demand-gain`. The table was computed by
+     `MeasuredRintPolicy` with `rint_sop_bench.json` at a full-throttle row and is valid for
+     these settings only.
+     - Gain 4.5: availability first drops below 100 % at about 32.5 % SOC, because the voltage
+       constraint takes over from the 5 A cap. It is 99 % at 29 %, 93 % at 25 %, 84 % at 20 %,
+       73 % at 15 %, 66 % at 12.5 %, 27 % at 12.1 % and 0 at 12.0 % (reserve 10 % + 2 % margin).
+     - Gain 1: availability stays at 100 % down to about 12.1 % and then falls to 0 at 12.0 %.
+     The earlier statement "the reduction starts near 12.4 %" was wrong for gain 4.5.
+   - With gain 4.5 a real-cell demonstration does not need an extreme discharge. Undervoltage
+     protection (3.0 V under load) can still end a run first. A demo with
      `--initial-soc 0.13` is a **declared**, not measured, starting point.
+   - See "SOC initialization and OCV CHECK" below for how the initial SOC is labelled and how
+     it can be compared with an OCV reading during a run.
 9. **TORCS power limiter latch.** The native limiter latches `FAULT_STALE` after 500 ms
    without feedback. In the bench console, `RESET POWER` re-arms it. The in-game HUD text
    "no power derating" is stale and wrong when `--propulsion-feedback` is used.
@@ -130,6 +143,171 @@ Read these before any hardware run.
 The absolute ceilings in `battery_bench.py` (`ABS_ELOAD_MAX_A = 6`, `ABS_CHARGE_MAX_A = 1`,
 `ABS_DISCHARGE_MAX_A = 5`, 2.8–4.2 V, PSU ≤ 1.1 A) cannot be raised from the CLI. The stage
 defaults are tighter (±0.5 A, e-load 2 A, 3.0–4.18 V).
+
+## SOC initialization and OCV CHECK
+
+SOC is a Coulomb count of the ESP32 cell current (charging positive) from an initial value.
+Neither the initial value nor the OCV comparison is a validated SOC measurement.
+
+### Initial SOC (`config.json` → `feedback.soc_init`)
+
+| Start option | `method` | `qualification` |
+|---|---|---|
+| `--initial-soc X` | `operator_asserted_soc` | `asserted`: a declared value, not derived from a voltage |
+| `--initial-ocv-V V` | `ocv_lookup_single_voltage` | `unqualified` |
+| `--initial-ocv-V V --initial-rest-s T`, with T ≥ `--ocv-min-rest-s` | `ocv_lookup_single_voltage` | `approximate` |
+
+- **Why it is never `qualified`:** the cell is disconnected when the bench starts, so the bench
+  cannot observe its rest current or temperature. `--initial-rest-s` is recorded as
+  `operator_declared`, not verified.
+- **What `rest_evidence` records:** the declared rest time, `rest_current: not_measured_by_bench`
+  and `temperature: not_measured`.
+- **Fixed fields:** `rest_qualified` is always `false`.
+- **Console:** the startup line prints the method and qualification and calls the value an estimate.
+
+### OCV CHECK (console command)
+
+`OCV CHECK` records one comparison between:
+- **CC-SOC:** the Coulomb-counted SOC.
+- **OCV-SOC:** the SOC that the candidate EVE 35V OCV curve gives for the present ESP32 cell
+  voltage, with no extrapolation outside 3.163–4.182 V.
+
+The difference is reported as **CC-SOC − OCV-SOC in percentage points (%p)**. The check never
+changes the SOC estimate (`correction_applied: false`).
+
+Rest is tracked continuously by `RestTracker` (`bench/battery/ocv_check.py`):
+- It uses measured cell current and voltage on the ESP32 clock.
+- It does not use TORCS speed. A stopped car is not evidence of rest, since auxiliary load,
+  regulation error and relaxation can remain.
+- A rest period ends at:
+  - any sample with |I_cell| > 10 mA;
+  - a missing value;
+  - a data gap over 1 s;
+  - an ESP32 reboot.
+
+| Qualification | Conditions |
+|---|---|
+| `qualified` | All of: rest ≥ 3600 s (the reference rest) with \|I\| ≤ 10 mA throughout; voltage settled (spread ≤ 8 mV, one INA3221 LSB, over the last 30 s); temperature measured within 25 ± 2 °C; fresh sample; cell connection confirmed; voltage inside the OCV table |
+| `approximate` | Rest ≥ `--ocv-min-rest-s` (default 60 s) and voltage settled, but the reference rest time is not reached and/or temperature is not measured. This is the normal bench case while the RTD is disabled |
+| `unqualified` | Any of: `NOT_AT_REST`, `REST_TOO_SHORT`, `VOLTAGE_NOT_SETTLED`, `ESP32_SAMPLE_STALE`, `CELL_CONNECTION_NOT_CONFIRMED`, `VOLTAGE_OUTSIDE_OCV_TABLE`, `TEMPERATURE_OUTSIDE_REFERENCE` |
+
+**Cell connection** counts as confirmed only after `CONNECTED`, in STARTING, RUNNING or
+SAFE_HOLD, and not while a disconnect probe is running. Before that, the ESP32 voltage is the
+PSU node, not the cell.
+
+**Each check is written to `control.jsonl` as an `OCV_CHECK` event with:**
+- time (ESP32 `t_ms`, host and wall clock), bench state;
+- voltage, current, temperature;
+- rest time, rest maximum |I| and voltage spread;
+- OCV-SOC, CC-SOC and the difference;
+- qualification and reasons;
+- CC integration status: gaps, re-anchors (gap/reboot), clamped samples, missing samples.
+
+The SOC observer also logs these events once per episode:
+- `SOC_SAMPLE_MISSING`;
+- `SOC_REANCHOR`, where the unobserved interval is not integrated;
+- `SOC_CLAMPED`, where SOC hit 0 or 1.
+
+**How to take a useful check:**
+1. Hold the cell at ~0 A:
+   - `NEUTRAL` in TORCS mode;
+   - `SET 0` in manual mode;
+   - or `STOP`, since SAFE_HOLD keeps the cell at ~0 A.
+2. Wait at least 60 s; longer is better. `STATUS` shows the current rest time.
+3. Type `OCV CHECK`.
+
+For the proposal's "< 10 % SOC error" target, report the %p difference together with its
+qualification. Do not report an `unqualified` check as an error measurement.
+
+**Limitations:**
+- **Relaxation:** a lithium-ion cell keeps relaxing for tens of minutes after load, so a
+  60–300 s rest underestimates the OCV after discharge (overestimates after charge).
+- **Flat curve:** the OCV curve is flat around 3.6–3.7 V, where 8 mV is roughly 1 %p of SOC.
+- **Candidate curve:** it comes from the literature, is not fitted to our cell, has no hysteresis
+  or temperature correction, and assumes a 3.5 Ah capacity.
+- **Current threshold:** the 10 mA rest threshold is close to the 8 mA current LSB and the observed
+  1–2 LSB offsets. Persistent offsets break rest periods, and the counter integrates them.
+- **Without feedback:** without `--propulsion-feedback` there is no Coulomb counter. `OCV CHECK` then
+  reports OCV-SOC and rest only.
+
+**When the OCV curve file is loaded** (`aps380_torcs_starter/profiles/eve_35v_ocv_candidate.json`):
+- **With `--propulsion-feedback`:** loaded at startup, before any port or output file is opened,
+  because the initial SOC and the SOP model need it. If the file is missing or invalid, the bench
+  exits with an error naming the file and starts nothing.
+- **Plain bench run:** never loaded unless `OCV CHECK` is typed, so the bench runs without the file.
+  - Rest is tracked from the start with the default criteria. These equal the shipped reference
+    values (10 mA, 3600 s, 25 ± 2 °C), and a test pins that equality.
+  - The curve is loaded on the first `OCV CHECK`. If loading fails, the console prints
+    `OCV CHECK unavailable: ...` and an `OCV_CHECK_ERROR` event is logged. The bench keeps running
+    and no check is recorded.
+  - If an edited reference has different rest criteria, rest tracking restarts with the reference
+    criteria (event `OCV_REST_TRACKING_RESTARTED`).
+- **`config.json` → `ocv_check_policy.source`:** says which case applied
+  (`ocv_reference` or `bench_defaults_until_first_ocv_check`).
+
+**Offline replay of the 2026-11-25 logs (control.jsonl cycles, scratch analysis, not committed):**
+- **Rests found:**
+  - Natural rests in those drives lasted 35–570 s. There were 8 checks that would have been
+    `approximate` and 4 `unqualified` (rest too short or voltage still moving).
+  - None was `qualified`, because no rest reached 3600 s and no temperature was measured.
+- **Within single runs:** the CC-SOC change was smaller in magnitude than the OCV-SOC change:
+  - 15:13 run: −7.5 %p vs −9.2 %p.
+  - 14:50 run: −1.7 %p vs −4.9 %p.
+
+**Correction (2026-11-28): the earlier "−0.0 to −10.7 %p" figure was a replay error.**
+- **What went wrong:** the replay anchored the Coulomb counter at the first connected-cell
+  voltage. At that moment the cell was discharging at about −0.96 A, because it was connected
+  before the PSU was on, so the e-load drew from the cell. That reading was a loaded terminal
+  voltage, not an OCV.
+- **Size of the error:** with R0 ≈ 0.1 Ω the IR drop was about 96 mV. For example, the 14:34 run
+  started at 3.608 V under load. 3.608 V + 96 mV = 3.704 V, which matches the preceding 318 s rest
+  at 3.704 V. Near 3.6–3.7 V that drop is roughly 10 %p of SOC, so the replay's start SOC, and
+  every absolute difference after it, was off by about that much.
+- **Live runs:** the live bench runs used `--initial-ocv-V 3.70` and did not use this anchor, so
+  the error was only in the replay. **Never pass a voltage measured under load as
+  `--initial-ocv-V`.**
+- **What is still valid:** the within-run changes and the rest counts above do not depend on the
+  anchor.
+
+**Corrected comparison over the whole day (2026-11-25):** this comparison is anchor-free. It runs
+from the first rest of ≥ 60 s at |I| ≤ 10 mA to the last one, across all runs.
+
+| Quantity | First rest → last rest | Change |
+|---|---|---|
+| Coulomb count (ESP32 CH3, cell connected) | −567 mAh | about −16.2 %p at 3.5 Ah |
+| OCV-SOC (candidate curve) | 3.704 V, 39.1 % → 3.496 V, 16.0 % | about −23.1 %p |
+| Disagreement between the two | | about 7 %p |
+
+**This 7 %p is a disagreement between two estimates, not a validated SOC error.** Neither
+estimate is a verified reference.
+- **Current measurement:** offset is not a plausible cause.
+  - ESP32 CH3 agreed with PSU − commanded e-load within about 0.2 % over a whole run (15:13 run:
+    −264.3 vs −263.9 mAh).
+  - ESP32 CH1 agreed with the e-load setpoint within 0.2 % above 2 A.
+  - An 8–16 mA offset over the ~65 min of connected time is at most about 0.5 %p.
+- **The likely causes are on the OCV side.** These are limitations of this comparison:
+  - **Voltage not fully relaxed:**
+    - In the last rest (569 s, after discharge) the voltage was 3.416 V at 10 s, 3.464 V at
+      60 s, 3.480 V at 120 s and 3.496 V at 569 s, and it was still rising. The end-of-day
+      OCV-SOC is therefore probably too low.
+    - Before the first rest the cell had been charged by the PSU, so that reading may be
+      slightly high.
+    - Together these exaggerate the OCV-SOC drop.
+  - **OCV–SOC curve:** the candidate curve is from the literature (EVE INR18650/35V, 25 °C,
+    1 h rest). It is not measured on our cell, and the cell's model and age are not verified.
+    Near 3.5–3.8 V one 8 mV voltage LSB is about 0.7–1.0 %p. The INA3221 bus-voltage accuracy
+    (about ±0.5 %, about ±18 mV) can shift the OCV-SOC by about ±2 %p.
+  - **Capacity:** the 3.5 Ah used to turn mAh into %p is the datasheet value, not measured.
+    Taken at face value, these rest points imply about 2.5 Ah. That figure is biased low by the
+    relaxation error above and is not a capacity measurement. The true effective capacity is
+    uncertain, somewhere between about 2.5 and 3.5 Ah.
+
+These effects cannot be separated with the 2026-11-25 data. Doing so would need:
+- longer rests;
+- a measured temperature;
+- a cell-specific OCV and capacity characterization.
+
+No automatic SOC correction is applied. The SOC calculation, OCV curve and capacity are unchanged.
 
 ## Running
 
@@ -155,7 +333,7 @@ The command used on 2026-11-25 was:
 Console commands:
 - Start and stop: `ARM BATTERY`, `CONNECTED`, `STOP`, `DISCONNECTED`, `QUIT`
 - Control: `SET <A>` (manual mode), `NEUTRAL`
-- Info and feedback: `STATUS`, `RESET POWER`
+- Info and feedback: `STATUS`, `OCV CHECK`, `RESET POWER`
 
 Live plot from the bench log (no serial port opened):
 

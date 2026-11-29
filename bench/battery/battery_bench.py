@@ -121,14 +121,17 @@ class Sample:
     v_cell: float
     state: str
     src: str
+    temp_C: float = math.nan   # ESP32 RTD temperature; NaN while the RTD is disabled (not used by control)
 
     @classmethod
     def from_row(cls, row, cell_positive='charging'):
         i3 = row.get('i3_A', math.nan)
+        temp = row.get('temp_C', math.nan)
         return cls(host_s=row['host_s'], t_ms=row['t_ms'], i_eload=row.get('i1_A', math.nan),
                    i_psu=row.get('i2_A', math.nan),
                    i_cell=i3 if cell_positive == 'charging' else -i3,
-                   v_cell=row.get('vbus3_V', math.nan), state=row['state'], src=row['src'])
+                   v_cell=row.get('vbus3_V', math.nan), state=row['state'], src=row['src'],
+                   temp_C=temp if isinstance(temp, (int, float)) else math.nan)
 
 
 def check_sample(sample, now_s, limits, phase):
@@ -502,16 +505,54 @@ class JsonlEventSink:
         return 'rewritten'
 
 
-def soc_init_record(args, initial_soc, reference_path):
-    """How the initial SOC was obtained, for config.json. No rest qualification is applied."""
+class OcvReferenceError(RuntimeError):
+    """The candidate OCV curve is needed by a requested feature but is missing or invalid."""
+
+
+def load_ocv_reference():
+    """Load the candidate OCV curve (cell_soc.DEFAULT_REFERENCE); returns (path, reference).
+
+    Only the features that use the curve call this: propulsion feedback (initial SOC and SOP) at
+    startup, and OCV CHECK when it is typed. A plain bench run never needs the file.
+    """
+    starter = str(ROOT / 'aps380_torcs_starter')
+    if starter not in sys.path:
+        sys.path.insert(0, starter)
+    import cell_soc
+    path = Path(cell_soc.DEFAULT_REFERENCE)
+    try:
+        return path, cell_soc.load_reference(path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise OcvReferenceError(f'OCV reference {path} could not be loaded ({type(exc).__name__}: {exc})') from exc
+
+
+def soc_init_record(args, initial_soc, reference_path, min_rest_s=60.0, reference_rest_s=3600.0):
+    """How the initial SOC was obtained, for config.json.
+
+    The bench cannot observe the cell before it is connected, so an initial OCV is never
+    'qualified': rest current and temperature are not measured, and a rest time can only be
+    declared by the operator (--initial-rest-s). Qualification:
+      asserted     --initial-soc (not derived from a voltage)
+      approximate  --initial-ocv-V with a declared rest of at least min_rest_s
+      unqualified  --initial-ocv-V without a declared rest, or a shorter one
+    """
     if args.initial_soc is not None:
         method, source = 'operator_asserted_soc', {'initial_soc_argument': args.initial_soc}
+        qualification = 'asserted'
+        evidence = None
     else:
         method = 'ocv_lookup_single_voltage'
         source = {'initial_ocv_V': args.initial_ocv_V, 'ocv_reference': str(reference_path)}
-    return {'method': method, 'initial_soc': initial_soc, **source, 'rest_qualified': False,
-            'note': ('Estimate only: no rest time, rest current or temperature check was made '
-                     '(cell_soc.RestEvidence is not applied by the bench).')}
+        declared = getattr(args, 'initial_rest_s', None)
+        evidence = {'rest_time_s': declared,
+                    'rest_time_source': 'operator_declared' if declared is not None else 'not_provided',
+                    'rest_current': 'not_measured_by_bench', 'temperature': 'not_measured',
+                    'min_rest_s_for_approximate': min_rest_s, 'reference_rest_s': reference_rest_s}
+        qualification = 'approximate' if declared is not None and declared >= min_rest_s else 'unqualified'
+    return {'method': method, 'initial_soc': initial_soc, **source, 'qualification': qualification,
+            'rest_evidence': evidence, 'rest_qualified': False,
+            'note': ('Estimate only: no rest time, rest current or temperature check was made by the bench '
+                     '(cell_soc.RestEvidence is not applied). Use OCV CHECK during the run to compare.')}
 
 
 def bench_config(args, feedback_info=None):
@@ -525,6 +566,7 @@ def bench_config(args, feedback_info=None):
         'propulsion_feedback': bool(args.propulsion_feedback),
         'feedback': feedback_info,   # None unless --propulsion-feedback
         'control_log': {'file': 'control.jsonl', 'mode': 'live_append_flush_per_event'},
+        'ocv_check_policy': getattr(args, 'ocv_check_policy', None),
     }
 
 
@@ -674,6 +716,10 @@ def parse_args(argv=None):
     init = ap.add_mutually_exclusive_group()
     init.add_argument('--initial-soc', type=float, help='Initial cell SOC fraction (0-1), operator-asserted')
     init.add_argument('--initial-ocv-V', type=float, help='Rested cell voltage used as OCV for the initial SOC')
+    ap.add_argument('--initial-rest-s', type=float,
+                    help='Operator-declared rest time (s) before the --initial-ocv-V reading; recorded, not verified')
+    ap.add_argument('--ocv-min-rest-s', type=float, default=60.0,
+                    help='Shortest measured rest (s) for an "approximate" OCV CHECK (default 60)')
     ap.add_argument('--sop-config', type=Path, help='Rint SOP parameters (default bench/battery/rint_sop_bench.json)')
     ap.add_argument('--output-dir', type=Path)
     args = ap.parse_args(argv)
@@ -686,6 +732,13 @@ def parse_args(argv=None):
             ap.error('--initial-soc must be a fraction in [0, 1]')
     elif args.initial_soc is not None or args.initial_ocv_V is not None or args.sop_config is not None:
         ap.error('--initial-soc/--initial-ocv-V/--sop-config need --propulsion-feedback')
+    if args.initial_rest_s is not None:
+        if args.initial_ocv_V is None:
+            ap.error('--initial-rest-s goes with --initial-ocv-V')
+        if not (math.isfinite(args.initial_rest_s) and args.initial_rest_s >= 0):
+            ap.error('--initial-rest-s must be >= 0')
+    if not (math.isfinite(args.ocv_min_rest_s) and 30 <= args.ocv_min_rest_s <= 3600):
+        ap.error('--ocv-min-rest-s must be in [30, 3600]')
     if not 1 <= args.command_hz <= 30:
         ap.error('--command-hz must be in [1, 30]')
     if not (math.isfinite(args.demand_gain) and 0 < args.demand_gain <= 10):
@@ -711,7 +764,7 @@ def parse_args(argv=None):
 
 
 HELP = ('Commands: ' + ARM_PHRASE + ' | CONNECTED | SET <cell A, + = charge> (manual) | NEUTRAL (0 A; in '
-        'TORCS mode toggles a hold) | STOP | DISCONNECTED | STATUS | QUIT | RESET POWER (propulsion feedback) | '
+        'TORCS mode toggles a hold) | STOP | DISCONNECTED | STATUS | OCV CHECK | QUIT | RESET POWER (propulsion feedback) | '
         '(mock only) PSU ON / PSU OFF / CELL ON / CELL OFF')
 
 
@@ -756,6 +809,21 @@ def start_torcs(args, out, feedback=None):
 
 
 def run(args):
+    import ocv_check                        # standard library only; the OCV curve is loaded only when needed
+    ocv_reference_path = ocv_reference = None
+    if args.propulsion_feedback:
+        # The initial SOC and the SOP model both use the OCV curve: fail before any port or file is opened.
+        try:
+            ocv_reference_path, ocv_reference = load_ocv_reference()
+            ocv_policy = ocv_check.OcvCheckPolicy.from_reference(ocv_reference, min_rest_s=args.ocv_min_rest_s)
+        except (OcvReferenceError, ValueError) as exc:
+            raise SystemExit(f'ERROR: {exc}\n--propulsion-feedback needs a valid OCV reference; nothing was started.')
+        ocv_policy_source = 'ocv_reference'
+    else:
+        # Plain run: the default criteria equal the shipped reference values (pinned by a test);
+        # the curve itself is loaded on the first OCV CHECK.
+        ocv_policy = ocv_check.OcvCheckPolicy(min_rest_s=args.ocv_min_rest_s).validate()
+        ocv_policy_source = 'bench_defaults_until_first_ocv_check'
     stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
     out = args.output_dir or ROOT / '.local' / 'battery-bench' / stamp
     out.mkdir(parents=True, exist_ok=True)
@@ -806,22 +874,27 @@ def run(args):
             return Sample.from_row(row, args.cell_positive)
 
     ctrl = BenchController(load, args.limits)
+    args.ocv_check_policy = dict(dataclasses.asdict(ocv_policy), source=ocv_policy_source)
+    rest = ocv_check.RestTracker(ocv_policy)
     observer = feedback = feedback_info = None
     if args.propulsion_feedback:
         import battery_feedback as bf
         from vehicle_power_limit import PowerFeedback
-        from cell_soc import DEFAULT_REFERENCE as ocv_reference_path
         sop_path = Path(args.sop_config or bf.DEFAULT_SOP_CONFIG)
         params = bf.load_sop_parameters(sop_path)
         initial = (args.initial_soc if args.initial_soc is not None
-                   else bf.load_reference().soc_from_ocv(args.initial_ocv_V))
+                   else ocv_reference.soc_from_ocv(args.initial_ocv_V))
         observer = bf.MeasuredSocObserver(params.capacity_Ah, initial,
-                                          stale_s=max(0.5, args.limits.esp32_stale_s))
+                                          stale_s=max(0.5, args.limits.esp32_stale_s),
+                                          on_event=lambda name, **fields: ctrl._event(name, **fields))
         policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state)
         feedback = PowerFeedback(policy)
-        feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path),
+        feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path, ocv_policy.min_rest_s,
+                                                     ocv_policy.reference_rest_s),
                          'sop_config': str(sop_path), 'sop_parameters': dataclasses.asdict(params),
                          'policy': policy.describe(), 'observer_stale_s': observer.stale_s}
+        print(f"Initial SOC {100 * initial:.1f} % ({feedback_info['soc_init']['method']}, "
+              f"{feedback_info['soc_init']['qualification']}; an estimate, not a measurement).")
         print(f'Propulsion feedback ON: initial SOC {initial:.3f}, gain {args.demand_gain:g}, '
               f'SOP max {params.maximum_discharge_A} A / floor {params.minimum_voltage_V} V / R0 {params.r0_ohm} ohm')
     if args.demand == 'torcs':
@@ -850,6 +923,7 @@ def run(args):
     threading.Thread(target=console, daemon=True).start()
 
     def handle(cmd):
+        nonlocal ocv_reference, rest
         up = cmd.upper()
         if up == ARM_PHRASE:
             print(ctrl.arm())
@@ -868,6 +942,9 @@ def run(args):
             print(ctrl.stop())
         elif up == 'STATUS':
             print(ctrl.status())
+            r = rest.snapshot()
+            print(f"  Rest: {'%.0f s' % r['rest_s'] if r['at_rest'] else 'no (' + str(r['last_break']) + ')'} "
+                  f"(|I| <= {rest.policy.rest_current_A * 1000:.0f} mA)")
             if feedback is not None:
                 snap, last = observer.snapshot(), feedback.latest
                 print(f"  SOC {100 * snap['soc']:.2f}% (gaps {snap['gaps']}) | SOP "
@@ -875,6 +952,30 @@ def run(args):
                       f"requested {last.get('vehicle_limit_requested_fraction', float('nan')):.3f} applied "
                       f"{last.get('vehicle_limit_applied_fraction', float('nan')):.3f} "
                       f"({last.get('vehicle_limit_state', '-')}) {feedback.error}")
+        elif up == 'OCV CHECK':
+            if ocv_reference is None:          # plain run: load the curve now; a failure never stops the bench
+                try:
+                    _path, loaded = load_ocv_reference()
+                    reference_policy = ocv_check.OcvCheckPolicy.from_reference(loaded, min_rest_s=args.ocv_min_rest_s)
+                except (OcvReferenceError, ValueError) as exc:
+                    ctrl._event('OCV_CHECK_ERROR', error=str(exc))
+                    print(f'OCV CHECK unavailable: {exc}. Nothing was recorded as a check; the bench keeps running.')
+                    return
+                ocv_reference = loaded
+                if reference_policy != rest.policy:
+                    rest = ocv_check.RestTracker(reference_policy)
+                    ctrl._event('OCV_REST_TRACKING_RESTARTED', policy=dataclasses.asdict(reference_policy))
+                    print('OCV reference rest criteria differ from the bench defaults: rest tracking restarted.')
+            connected =(ctrl.cell_connected and ctrl.state in ('STARTING', 'RUNNING', 'SAFE_HOLD')
+                         and not ctrl.disconnect_probe)
+            record = ocv_check.ocv_check(ocv_reference, rest, ctrl.last_sample, time.perf_counter(),
+                                         args.limits.esp32_stale_s, connected, ctrl.state,
+                                         cc=observer.snapshot() if observer is not None else None,
+                                         soc_init=feedback_info['soc_init'] if feedback_info else None)
+            ctrl._event('OCV_CHECK', **record)
+            print(ocv_check.describe(record))
+            if observer is None:
+                print('  (No Coulomb-counted SOC: start with --propulsion-feedback and an initial SOC to compare.)')
         elif up == 'RESET POWER':
             if feedback is None:
                 print('Propulsion feedback is not enabled.')
@@ -912,6 +1013,7 @@ def run(args):
                     sample = None
                 if sample is not None:
                     ctrl.step(sample)          # safety path at the ESP32 rate (10 Hz)
+                    rest.update(sample)        # OCV CHECK bookkeeping only
                     if observer is not None:
                         observer.update(sample)
                 else:

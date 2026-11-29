@@ -32,10 +32,17 @@ def load_sop_parameters(path=DEFAULT_SOP_CONFIG):
 
 
 class MeasuredSocObserver:
-    """Thread-safe Coulomb counter fed with bench Samples (charging-positive i_cell)."""
+    """Thread-safe Coulomb counter fed with bench Samples (charging-positive i_cell).
+
+    Integration status is counted so a run can be audited: samples skipped for missing values,
+    re-anchors after a gap or ESP32 reboot (the unobserved interval is never integrated) and
+    samples where the SOC hit the [0, 1] boundary. on_event(name, **fields), if set, receives
+    SOC_SAMPLE_MISSING / SOC_REANCHOR / SOC_CLAMPED once at the start of each episode.
+    The SOC calculation itself is unchanged by this bookkeeping.
+    """
 
     def __init__(self, capacity_Ah, initial_soc, max_gap_s=1.0, stale_s=0.5,
-                 temperature_C=25.0, clock=time.perf_counter):
+                 temperature_C=25.0, clock=time.perf_counter, on_event=None):
         if not (math.isfinite(initial_soc) and 0 <= initial_soc <= 1):
             raise ValueError('initial SOC must be a fraction in [0, 1]')
         self.capacity_Ah, self.initial_soc = capacity_Ah, initial_soc
@@ -48,29 +55,62 @@ class MeasuredSocObserver:
         self.last_host_s = None
         self.gaps = 0
         self.samples = 0
+        self.on_event = on_event
+        self.missing_samples = 0
+        self.reanchors = {'gap': 0, 'reboot': 0}
+        self.clamped_samples = 0
+        self._missing_episode = False
+        self._clamp_episode = False
+
+    def _emit(self, events):
+        if self.on_event is not None:
+            for name, fields in events:
+                self.on_event(name, **fields)
 
     def update(self, sample):
+        events = []
         values = (sample.i_cell, sample.v_cell)
         if any(not isinstance(v, (int, float)) or math.isnan(v) for v in values) or sample.v_cell <= 0:
+            with self.lock:
+                self.missing_samples += 1
+                if not self._missing_episode:
+                    self._missing_episode = True
+                    events.append(('SOC_SAMPLE_MISSING', dict(t_ms=sample.t_ms, soc=self.soc,
+                                                              missing_samples=self.missing_samples)))
+            self._emit(events)
             return
         m = CellMeasurement('esp32', sample.t_ms / 1000.0, sample.v_cell, sample.i_cell, self.temperature_C)
         with self.lock:
+            self._missing_episode = False
             if self.counter is None:
                 self.counter = CoulombCounter(self.capacity_Ah, self.max_gap_s, self.soc, m)
             elif sample.t_ms <= self.last_t_ms or (sample.t_ms - self.last_t_ms) / 1000.0 > self.max_gap_s:
                 # Reboot or gap: never integrate the unobserved interval; re-anchor at the current SOC.
+                kind = 'reboot' if sample.t_ms <= self.last_t_ms else 'gap'
                 self.gaps += 1
+                self.reanchors[kind] += 1
+                events.append(('SOC_REANCHOR', dict(kind=kind, t_ms=sample.t_ms, previous_t_ms=self.last_t_ms,
+                                                    soc=self.soc, gaps=self.gaps)))
                 self.counter = CoulombCounter(self.capacity_Ah, self.max_gap_s, self.soc, m)
             else:
-                self.soc = self.counter.update(m).soc
+                estimate = self.counter.update(m)
+                self.soc = estimate.soc
+                if estimate.boundary_clipped:
+                    self.clamped_samples += 1
+                    if not self._clamp_episode:
+                        events.append(('SOC_CLAMPED', dict(t_ms=sample.t_ms, soc=self.soc,
+                                                           soc_unclamped=estimate.soc_unclamped)))
+                self._clamp_episode = estimate.boundary_clipped
             self.last_t_ms, self.last_host_s = sample.t_ms, sample.host_s
             self.samples += 1
+        self._emit(events)
 
     def snapshot(self):
         with self.lock:
             age = None if self.last_host_s is None else self.clock() - self.last_host_s
             return dict(soc=self.soc, age_s=age, fresh=age is not None and age <= self.stale_s,
-                        gaps=self.gaps, samples=self.samples)
+                        gaps=self.gaps, samples=self.samples, missing_samples=self.missing_samples,
+                        reanchors=dict(self.reanchors), clamped_samples=self.clamped_samples)
 
 
 class MeasuredRintPolicy:
