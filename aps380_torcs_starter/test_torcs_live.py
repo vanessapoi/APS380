@@ -7,9 +7,11 @@ import socket
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from torcs_live import BASE,CSV_FIELDS,LiveProcessor,LiveReceiver,replay_native
+from torcs_live import (BASE,CSV_FIELDS,LiveProcessor,LiveReceiver,profile_fieldnames,replay_native,
+                        write_report)
 
 PROFILE=(BASE/'profiles/tesla_model3_rwd.json').read_bytes()
 CONFIG=json.loads((BASE/'profiles/live_scaling_demo.json').read_text())
@@ -215,6 +217,53 @@ class LiveLoopbackTest(unittest.TestCase):
                     self.assertIn('UNAVAILABLE',ui.values.cget('text'))
                 finally:ui.root.destroy()
             finally:r.socket.close();r.log.close()
+
+
+class LiveProfileCsvTest(unittest.TestCase):
+    """live_profile.csv must keep every received row even when row keys change mid-run."""
+
+    def test_fieldnames_keep_first_row_order_and_append_new_keys(self):
+        rows=[{'a':1,'b':2},{'a':3,'b':4,'late':5},{'b':6},{'a':7,'b':8,'later':9,'late':10}]
+        self.assertEqual(profile_fieldnames(rows),['a','b','late','later'])
+        self.assertEqual(profile_fieldnames([]),[])
+
+    def rows_with_changing_keys(self):
+        p=LiveProcessor(PROFILE,CONFIG,True)
+        rows=[]
+        for i in range(8):
+            frame=packet(p,i*.02,i,power=1000*i)
+            row=dict(accept(p,frame))
+            row['received_qpc_s']=frame['sender_qpc_s']+.001
+            if i<3:row['early_only']=i                       # present only in the first rows
+            if i>=5:row['sop_waiting_for_measurement']=True  # appears mid-run (bench left RUNNING)
+            rows.append(row)
+        return p,rows
+
+    def test_report_keeps_all_rows_and_writes_md_and_png(self):
+        processor,rows=self.rows_with_changing_keys()
+        with tempfile.TemporaryDirectory() as folder:
+            out=Path(folder)
+            with (out/'received.jsonl').open('w') as stream:
+                stream.write(json.dumps({'kind':'state','state':'RECEIVING'})+'\n')
+                for row in rows:stream.write(json.dumps({'kind':'sample','row':row,'processing_ms':.1})+'\n')
+            (out/'vehicle_profile.json').write_bytes(PROFILE)
+            (out/'scaling_config.json').write_text(json.dumps(CONFIG))
+            receiver=SimpleNamespace(output=out,processor=processor,failed=None,
+                                     expected_shutdown_resets=0,hud_stats={})
+            with patch.dict(os.environ,{'MPLCONFIGDIR':str(out/'mpl')}):
+                report=write_report(receiver)
+            self.assertEqual(report['samples'],len(rows))
+            with (out/'live_profile.csv').open(newline='') as stream:
+                reader=csv.DictReader(stream);written=list(reader)
+            self.assertEqual(len(written),len(rows))
+            self.assertEqual(reader.fieldnames[:len(rows[0])],list(rows[0]))
+            self.assertEqual(reader.fieldnames[-1],'sop_waiting_for_measurement')
+            self.assertEqual([r['early_only'] for r in written],['0','1','2','','','','',''])
+            self.assertEqual([r['sop_waiting_for_measurement'] for r in written],['']*5+['True']*3)
+            self.assertEqual([float(r['time_s']) for r in written],[row['time_s'] for row in rows])
+            self.assertTrue((out/'timing_report.md').exists())
+            self.assertTrue((out/'live_profile.png').exists())
+            self.assertTrue((out/'timing_report.json').exists())
 
 
 if __name__=='__main__':unittest.main()

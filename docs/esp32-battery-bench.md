@@ -59,6 +59,7 @@ Legend:
 | Session config records feedback/initial-SOC options | Completed (unit/mock tests) | `config.json` stores gain, stale window, `propulsion_feedback`, SOC init method and value (marked `rest_qualified: false`), SOP config path, parameters and policy |
 | Live `control.jsonl` (append + flush per event) | Completed (unit/mock tests) | Can be followed during a run; a write error falls back to a full rewrite at exit. Not yet run on hardware |
 | Shutdown/report errors logged | Completed (unit/mock tests) | `SHUTDOWN_ERROR` event with stage and traceback in `control.jsonl` |
+| TORCS telemetry report in feedback runs | Fixed (unit tests + offline replay) | `live_profile.csv` now uses every key seen in any row (first-row order kept, new keys appended, missing cells empty). Runs 2026-11-25 14:50 and 15:33 had been truncated (307 and 27,440 rows missing, no `timing_report.md`/`live_profile.png`); regenerating from their complete `received.jsonl` restores all rows. Their saved files in `.local/` were not rewritten |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
 
 ### Mock vs hardware evidence

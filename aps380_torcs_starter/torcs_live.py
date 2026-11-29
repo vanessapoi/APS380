@@ -425,6 +425,21 @@ def describe_stale_intervals(events):
     return result
 
 
+def profile_fieldnames(rows):
+    """CSV header for live_profile.csv: every key seen in any row, in first-seen order.
+
+    The first row's column order is kept; keys that appear only in later rows (for example
+    policy diagnostics added after a state change) are appended in the order they first occur.
+    Rows without a key get an empty cell.
+    """
+    names = dict.fromkeys(rows[0]) if rows else {}
+    for row in rows[1:]:
+        for key in row:
+            if key not in names:
+                names[key] = None
+    return list(names)
+
+
 def write_report(receiver):
     events = [json.loads(line) for line in (receiver.output/'received.jsonl').read_text().splitlines()]
     rows = [event['row'] for event in events if event['kind']=='sample']
@@ -464,7 +479,8 @@ def write_report(receiver):
     (receiver.output/'timing_report.json').write_text(json.dumps(report,indent=2)+'\n')
     if rows:
         with (receiver.output/'live_profile.csv').open('w',newline='') as stream:
-            writer=csv.DictWriter(stream,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
+            writer=csv.DictWriter(stream,fieldnames=profile_fieldnames(rows),restval='')
+            writer.writeheader();writer.writerows(rows)
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
