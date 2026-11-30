@@ -22,7 +22,8 @@ Every value in a snapshot is a "reading": value, unit, kind, source, timestamp, 
           requests and setpoints) | simulated (TORCS vehicle model) | computed (arithmetic on the
           above) | estimate (SOC, SOP, propulsion fraction) | not_available
 Values that are not recorded (temperature while the RTD is disabled, BK8500 or PSU readback, gear)
-stay NOT AVAILABLE; nothing is filled in. Timestamps are the bench PC's perf_counter, so ages are
+stay NOT AVAILABLE; nothing is filled in. Run energy totals (EnergyTotals) and the vehicle drive
+state (classify_drive; direction only INFERRED) are derived from records that are already logged. Timestamps are the bench PC's perf_counter, so ages are
 only meaningful when this process runs on the same PC as the bench.
 """
 import argparse
@@ -140,13 +141,155 @@ class LineTail:
 
 # -------------------------------------------------------------------------------------------- the state
 
-TELEMETRY_FIELDS = ('received_qpc_s', 'time_s', 'speed_mps', 'throttle', 'brake', 'motor_power_W', 'motor_torque_Nm',
-                    'motor_radps', 'pack_power_W', 'pack_voltage_V', 'pack_current_A', 'soc',
+TELEMETRY_FIELDS = ('received_qpc_s', 'time_s', 'speed_mps', 'longitudinal_mps', 'throttle', 'brake', 'motor_power_W',
+                    'motor_torque_Nm', 'motor_radps', 'pack_power_W', 'pack_voltage_V', 'pack_current_A', 'soc',
+                    'charge_Wh', 'discharge_Wh',
                     'cell_current_unclamped_A', 'cell_current_command_A', 'measured_soc', 'measured_soc_age_s',
                     'sop_max_discharge_W', 'sop_max_discharge_A', 'sop_voltage_constraint_A',
                     'sop_soc_budget_constraint_A', 'sop_ocv_candidate_V', 'sop_model_valid', 'sop_reason',
                     'vehicle_limit_requested_fraction', 'vehicle_limit_applied_fraction', 'vehicle_limit_state',
                     'vehicle_limit_error', 'demand_gain', 'bench_state', 'session_id', 'sequence', 'continuity_break')
+
+
+class EnergyTotals:
+    """Run energy totals, integrated once per record in file order (the bounded buffers cannot give them).
+
+    Simulated pack (TORCS): `charge_Wh` / `discharge_Wh` are the native cumulative counters of energy
+    into / out of the simulated pack (pack power < 0 / > 0, auxiliary load included), integrated every
+    2 ms physics step. They only grow within a TORCS session and start again at 0 in a new one, and
+    energy is already counted before the first logged sample. A run total is therefore last - first
+    observed value per session, summed over sessions; a decrease inside a session (counter reset)
+    closes the segment and starts a new one. Lost telemetry packets lose no energy: the next counter
+    includes it.
+
+    Physical cell (bench log, ESP32 values at 10 Hz): the cell power V x I (charging positive) is
+    integrated from one cycle to the next (sample and hold). A step is skipped, and counted as a gap,
+    when the samples are more than CELL_MAX_GAP_S apart or a voltage or current is missing or outside
+    CELL_V_RANGE. Currents below CELL_MIN_A count as zero (ESP32 offsets are 1-2 LSB of 8 mA).
+    """
+
+    CELL_MAX_GAP_S = 0.5
+    CELL_V_RANGE = (2.5, 4.5)
+    CELL_MIN_A = 0.02
+
+    def __init__(self):
+        self.reset_pack()
+        self.reset_cell()
+
+    def reset_pack(self):
+        self.sessions = {}                 # session id -> [first charge, first discharge, last charge, last discharge]
+        self.closed = [0.0, 0.0]           # regen / discharge of segments closed by a counter reset
+        self.counter_resets = self.pack_samples = self.pack_invalid = 0
+
+    def reset_cell(self):
+        self.cell = [0.0, 0.0]             # charge / discharge Wh
+        self.previous = None               # (host_s, power_W) of the last valid sample
+        self.integrated_s = self.gap_s = 0.0
+        self.gaps = self.cell_samples = self.cell_invalid = 0
+
+    def on_telemetry(self, row):
+        charge, discharge = row.get('charge_Wh'), row.get('discharge_Wh')
+        if not (_finite(charge) and _finite(discharge)):
+            self.pack_invalid += 1
+            return
+        self.pack_samples += 1
+        seg = self.sessions.get(row.get('session_id'))
+        if seg is None:
+            self.sessions[row.get('session_id')] = [charge, discharge, charge, discharge]
+            return
+        if charge < seg[2] - 1e-9 or discharge < seg[3] - 1e-9:
+            self.closed[0] += seg[2] - seg[0]
+            self.closed[1] += seg[3] - seg[1]
+            seg[:] = [charge, discharge, charge, discharge]
+            self.counter_resets += 1
+            return
+        seg[2], seg[3] = charge, discharge
+
+    def on_cycle(self, record):
+        host, v, i = record.get('host_s'), record.get('v_cell'), record.get('i_cell')
+        valid = _finite(v) and _finite(i) and self.CELL_V_RANGE[0] <= v <= self.CELL_V_RANGE[1]
+        if not valid:
+            self.cell_invalid += 1
+        if self.previous is not None and valid:
+            dt = host - self.previous[0]
+            if 0 < dt <= self.CELL_MAX_GAP_S:
+                p = self.previous[1]
+                self.cell[0 if p > 0 else 1] += abs(p) * dt / 3600.0
+                self.integrated_s += dt
+            elif dt > self.CELL_MAX_GAP_S:
+                self.gap_s += dt
+                self.gaps += 1
+        elif self.previous is not None and not valid:
+            self.gaps += 1
+        if valid:
+            self.cell_samples += 1
+            self.previous = (host, v * i if abs(i) >= self.CELL_MIN_A else 0.0)
+        else:
+            self.previous = None
+
+    def pack_totals(self):
+        if not self.sessions:
+            return None, None
+        regen = self.closed[0] + sum(s[2] - s[0] for s in self.sessions.values())
+        discharge = self.closed[1] + sum(s[3] - s[1] for s in self.sessions.values())
+        return regen, discharge
+
+    def cell_totals(self):
+        return (None, None) if self.cell_samples == 0 else tuple(self.cell)
+
+
+DRIVE_POWER_W = 50.0         # |motor power| below this is COAST (same threshold as the in-game HUD)
+DIRECTION_MIN_MPS = 0.3      # below this the direction of travel is not inferred
+
+
+def infer_direction(row):
+    """'D' or 'R' from the motion, or None. There is no gear telemetry: in reverse the gearbox ratio is
+    negative, so motor speed and longitudinal speed have opposite signs (rolling back in D: both negative)."""
+    v, w = (row or {}).get('longitudinal_mps'), (row or {}).get('motor_radps')
+    if not (_finite(v) and _finite(w)) or abs(v) < DIRECTION_MIN_MPS or abs(w) < 1.0:
+        return None
+    return 'D' if (v > 0) == (w > 0) else 'R'
+
+
+def classify_drive(row, unvalidated=None):
+    """(state, regen_source, detail) from one TORCS sample; state is DRIVE, REGEN or COAST, or None.
+
+    REGEN is split using the motor torque and the vehicle profile, never the brake pedal alone:
+      LIFT-OFF                  brake not pressed, or the profile has no brake regeneration, or reverse
+      BRAKE-BLENDED             brake pressed with the accelerator at/above the neutral point (no lift-off
+                                is possible), in a profile with brake regeneration
+      LIFT-OFF + BRAKE-BLENDED  brake pressed and the regenerative torque exceeds what lift-off alone gives
+      UNKNOWN                   the profile or a needed field is missing
+    """
+    p = (row or {}).get('motor_power_W')
+    if not _finite(p):
+        return None, None, 'no motor power in the TORCS sample'
+    if p > DRIVE_POWER_W:
+        return 'DRIVE', None, 'motor delivers power (TORCS model)'
+    if p >= -DRIVE_POWER_W:
+        return 'COAST', None, f'|motor power| below {DRIVE_POWER_W:g} W'
+    brake, throttle = row.get('brake'), row.get('throttle')
+    torque, omega, v = row.get('motor_torque_Nm'), row.get('motor_radps'), row.get('longitudinal_mps')
+    u = unvalidated or {}
+    needed = (u.get('neutral_pedal', .05), u.get('lift_off_torque_Nm'), u.get('max_regen_shaft_power_W'))
+    if not all(_finite(x) for x in (brake, throttle, torque, omega, v) + needed):
+        return 'REGEN', 'UNKNOWN', 'vehicle profile or sample fields missing'
+    neutral, lift_torque, regen_power = needed
+    if brake <= 0.05:
+        return 'REGEN', 'LIFT-OFF', 'accelerator released, no brake'
+    if not (_finite(u.get('brake_regen_max_torque_Nm')) and u['brake_regen_max_torque_Nm'] > 0):
+        return 'REGEN', 'LIFT-OFF', 'this vehicle profile has no brake-pedal regeneration'
+    if infer_direction(row) == 'R':
+        return 'REGEN', 'LIFT-OFF', 'reverse (inferred): the brake pedal is friction only'
+    lift = 0.0
+    if throttle <= neutral:
+        lift = (min(lift_torque, regen_power / max(abs(omega), 1.0)) * min(abs(v) / 2.0, 1.0)
+                * max(0.0, 1.0 - throttle / neutral))
+    if lift <= 1e-6:
+        return 'REGEN', 'BRAKE-BLENDED', 'brake pressed, no lift-off possible: regeneration replaces rear friction'
+    if abs(torque) > lift + max(1.0, 0.02 * lift):
+        return 'REGEN', 'LIFT-OFF + BRAKE-BLENDED', f'motor torque above the {lift:.0f} Nm lift-off share'
+    return 'REGEN', 'LIFT-OFF', 'brake pressed but no extra regeneration (lift-off at its limit or no room)'
 
 
 class Buffers:
@@ -208,6 +351,8 @@ class BenchLive:
             self.run_changes += 1
         self.run_dir = run_dir
         self.config = None
+        self.vehicle_profile = None       # telemetry/vehicle_profile.json, written by the TORCS receiver
+        self.energy = EnergyTotals()
         self.buf = Buffers(**self.buffer_sizes)
         tails = {} if run_dir is None else {
             'esp32': run_dir / 'esp32' / 'raw.log', 'control': run_dir / 'control.jsonl',
@@ -231,6 +376,12 @@ class BenchLive:
                 self.config = json.loads((self.run_dir / 'config.json').read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 self.config = None        # not written yet, or being written: retry next poll
+        if self.vehicle_profile is None and self.run_dir is not None:
+            try:
+                profile = json.loads((self.run_dir / 'telemetry' / 'vehicle_profile.json').read_text(encoding='utf-8'))
+                self.vehicle_profile = profile if isinstance(profile, dict) else None
+            except (OSError, ValueError):
+                self.vehicle_profile = None
 
     # ---- polling
     def poll(self):
@@ -262,9 +413,11 @@ class BenchLive:
         elif name == 'control':
             self.buf.cycles.clear()
             self.buf.commands.clear()
+            self.energy.reset_cell()
             self.markers, self.soc_final, self.soc_final_unavailable, self.last_ocv_check = {}, None, None, None
         else:
             self.buf.telemetry.clear()
+            self.energy.reset_pack()
             self.receiver_state = None
 
     def _feed_esp32(self, line):
@@ -308,6 +461,7 @@ class BenchLive:
         if name == 'cycle':
             if record.get('t_ms') is not None:
                 self.buf.cycles.append(record)
+                self.energy.on_cycle(record)
         elif name == 'cmd':
             self.buf.commands.append(record)
         else:
@@ -335,6 +489,7 @@ class BenchLive:
             row = record['row']
             kept = {k: row.get(k) for k in TELEMETRY_FIELDS}
             self.buf.telemetry.append(kept)
+            self.energy.on_telemetry(kept)
             for listener in self.listeners:
                 listener.on_telemetry(kept)
         elif kind in ('state', 'ended', 'receiver_error', 'expected_shutdown_reset'):
@@ -421,8 +576,9 @@ class BenchLive:
         temp = (reading(s['temp_C'], 'C', meas_kind, s['source'], s['host_s'], now, stale_s)
                 if s and _finite(s.get('temp_C')) else unavailable('C', 'not measured: the RTD is disabled'))
         cell = {'voltage_V': m('v_cell', 'V'), 'current_A': m('i_cell', 'A'),
-                'power_W': reading(power, 'W', 'computed', 'derived: V x I (ESP32)', s and s['host_s'], now, stale_s,
-                                   'charging positive'),
+                'power_W': reading(power, 'W', 'computed',
+                                   'derived: V x I (MOCK bench)' if meas_kind == 'mock' else 'derived: V x I (ESP32)',
+                                   s and s['host_s'], now, stale_s, 'charging positive'),
                 'temperature_C': temp}
         channels = {'eload_ch1_A': m('i_eload', 'A'), 'psu_ch2_A': m('i_psu', 'A'),
                     'esp32_state': m('state', '')}
@@ -488,9 +644,44 @@ class BenchLive:
                    'motor_torque_Nm': t('motor_torque_Nm', 'Nm', 'simulated'),
                    'motor_rpm': t('motor_radps', 'rpm', 'simulated', 60 / (2 * math.pi)),
                    'throttle': t('throttle', 'fraction', 'simulated'), 'brake': t('brake', 'fraction', 'simulated'),
-                   'pack_power_kW': t('pack_power_W', 'kW', 'simulated', 1e-3),
+                   'pack_power_kW': t('pack_power_W', 'kW', 'simulated', 1e-3,
+                                      note='positive = the simulated pack discharges (TORCS sign)'),
+                   'pack_voltage_V': t('pack_voltage_V', 'V', 'simulated',
+                                       note='constant nominal voltage of the vehicle model, not a measurement'),
+                   'pack_current_A': t('pack_current_A', 'A', 'simulated',
+                                       note='pack power / nominal voltage; positive = discharge (TORCS sign)'),
                    'pack_soc_simulated': t('soc', 'fraction', 'simulated', note='vehicle model pack, not the cell'),
                    'gear': unavailable('', 'not in the TORCS telemetry')}
+        state, regen_source, drive_note = classify_drive(tel, (self.vehicle_profile or {}).get('unvalidated'))
+        direction = infer_direction(tel)
+        vehicle['drive_state'] = (reading(state, '', 'computed', 'derived: TORCS motor power', tel_host, now,
+                                          lim['telemetry_max_age_s'], drive_note) if tel is not None else
+                                  unavailable('', 'no TORCS telemetry', 'torcs_telemetry'))
+        vehicle['regen_source'] = reading(regen_source, '', 'computed', 'derived: TORCS torque, pedals and vehicle '
+                                          'profile', tel_host, now, lim['telemetry_max_age_s'], drive_note)
+        vehicle['direction_inferred'] = reading(
+            direction, '', 'computed', 'derived: signs of motor and vehicle speed', tel_host, now,
+            lim['telemetry_max_age_s'], 'INFERRED from motion; there is no gear telemetry' if direction else
+            f'not inferred: below {DIRECTION_MIN_MPS:g} m/s or no telemetry (no gear telemetry)')
+
+        # Run energy totals (EnergyTotals); stale with their stream.
+        pack_regen, pack_discharge = self.energy.pack_totals()
+        cell_charge, cell_discharge = self.energy.cell_totals()
+        cell_source = f"derived: integral of V x I ({'MOCK bench' if meas_kind == 'mock' else 'ESP32'} via bench log)"
+        pack_note = 'TORCS charge/discharge counters since the first sample read in this run'
+        energy = {
+            'pack_regen_Wh': reading(pack_regen, 'Wh', 'simulated', 'torcs_telemetry', tel_host, now,
+                                     lim['telemetry_max_age_s'], pack_note + ' (energy into the simulated pack)'),
+            'pack_discharge_Wh': reading(pack_discharge, 'Wh', 'simulated', 'torcs_telemetry', tel_host, now,
+                                         lim['telemetry_max_age_s'], pack_note),
+            'cell_charge_Wh': reading(cell_charge, 'Wh', 'computed', cell_source, cycle and cycle['host_s'], now,
+                                      stale_s, 'cell power while charging (I > 0), integrated per bench cycle'),
+            'cell_discharge_Wh': reading(cell_discharge, 'Wh', 'computed', cell_source, cycle and cycle['host_s'],
+                                         now, stale_s),
+            'meta': {'sessions': len(self.energy.sessions), 'counter_resets': self.energy.counter_resets,
+                     'pack_samples': self.energy.pack_samples, 'cell_samples': self.energy.cell_samples,
+                     'cell_integrated_s': self.energy.integrated_s, 'cell_gap_s': self.energy.gap_s,
+                     'cell_gaps': self.energy.gaps, 'cell_invalid': self.energy.cell_invalid}}
 
         # States.
         safe_hold = self.markers.get('SAFE_HOLD')
@@ -510,7 +701,7 @@ class BenchLive:
                                                       'measurement')}
         return {'run': self._run_info(now), 'cell': cell, 'channels': channels, 'currents': currents,
                 'soc': soc, 'sop': sop, 'propulsion': propulsion, 'vehicle': vehicle, 'bench': bench,
-                'derived': derived, 'readback': readback, 'health': self._health(now, lim)}
+                'derived': derived, 'readback': readback, 'energy': energy, 'health': self._health(now, lim)}
 
     def _run_info(self, now):
         cfg = self.config or {}
@@ -551,7 +742,8 @@ class BenchLive:
         """[(host_s, value)] of one series inside the last window_s seconds (bounded by the buffers)."""
         now = self.clock() if now is None else now
         start = now - window_s
-        if series in ('cell_voltage_V', 'cell_current_A', 'cell_power_W', 'eload_ch1_A', 'psu_ch2_A', 'kcl_residual_A'):
+        if series in ('cell_voltage_V', 'cell_current_A', 'cell_power_W', 'cell_discharge_power_W', 'eload_ch1_A',
+                      'psu_ch2_A', 'kcl_residual_A'):
             if self.buf.esp32:
                 rows = [(r['host_s'], r.get('vbus3_V'), r.get('i3_A'), r.get('i1_A'), r.get('i2_A'))
                         for r in self.buf.esp32 if r['host_s'] >= start]
@@ -560,6 +752,8 @@ class BenchLive:
                         for r in self.buf.cycles if r['host_s'] >= start]
             pick = {'cell_voltage_V': lambda v, i, e, p: v, 'cell_current_A': lambda v, i, e, p: i,
                     'cell_power_W': lambda v, i, e, p: v * i if _finite(v) and _finite(i) else None,
+                    # discharge positive, for comparison with the simulated pack power (TORCS sign)
+                    'cell_discharge_power_W': lambda v, i, e, p: -v * i if _finite(v) and _finite(i) else None,
                     'eload_ch1_A': lambda v, i, e, p: e, 'psu_ch2_A': lambda v, i, e, p: p,
                     'kcl_residual_A': lambda v, i, e, p: (p - e - i) if all(_finite(x) for x in (p, e, i)) else None}
             return [(h, pick[series](v, i, e, p)) for h, v, i, e, p in rows]
@@ -589,6 +783,7 @@ class BenchLive:
                      'requested_fraction': ('vehicle_limit_requested_fraction', 1.0),
                      'applied_fraction': ('vehicle_limit_applied_fraction', 1.0), 'speed_kmh': ('speed_mps', 3.6),
                      'motor_power_kW': ('motor_power_W', 1e-3), 'motor_torque_Nm': ('motor_torque_Nm', 1.0),
+                     'pack_power_kW': ('pack_power_W', 1e-3),
                      'throttle': ('throttle', 1.0), 'brake': ('brake', 1.0),
                      'pre_gain_torcs_A': ('cell_current_unclamped_A', 1.0),
                      'sop_max_discharge_A': ('sop_max_discharge_A', 1.0),
@@ -600,7 +795,8 @@ class BenchLive:
                     for r in self.buf.telemetry if r['received_qpc_s'] >= start]
         raise KeyError(f'unknown series {series!r}')
 
-    SERIES = ('cell_voltage_V', 'cell_current_A', 'cell_power_W', 'eload_ch1_A', 'psu_ch2_A', 'kcl_residual_A',
+    SERIES = ('cell_voltage_V', 'cell_current_A', 'cell_power_W', 'cell_discharge_power_W', 'pack_power_kW',
+              'eload_ch1_A', 'psu_ch2_A', 'kcl_residual_A',
               'requested_A', 'demand_raw_A', 'eload_setpoint_A', 'applied_A', 'tracking_error_A', 'measured_soc',
               'sop_max_discharge_W', 'requested_fraction', 'applied_fraction', 'speed_kmh', 'motor_power_kW',
               'motor_torque_Nm', 'throttle', 'brake', 'pre_gain_torcs_A', 'sop_max_discharge_A',

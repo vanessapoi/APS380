@@ -42,10 +42,12 @@ THEME = {
     'dim': '#6b6b6b', 'grid': '#303030', 'axis': '#474747',
     'series': ['#338ced', '#e76624', '#00a888', '#d28e05', '#9887ef'],
     'good': '#0aac23', 'warning': '#fbb315', 'serious': '#f18a59', 'critical': '#dc3c3d', 'neutral': '#6b6b6b',
+    # vehicle drive state (not health): same hues as the power plot series
+    'drive': '#338ced', 'regen': '#00a888', 'regen_band': '#00a888',
 }
 STATUS_TEXT_ON = {'warning': '#0b0b0b'}          # dark text on the yellow chip; white elsewhere
-TILE_FONT = 36
-ICONS = {'good': '●', 'warning': '▲', 'serious': '▲', 'critical': '■', 'neutral': '○'}
+TILE_FONT = 26
+ICONS = {'good': '●', 'warning': '▲', 'serious': '▲', 'critical': '■', 'neutral': '○', 'drive': '▶', 'regen': '◀'}
 SOURCE_LABELS = {'esp32_raw_log': 'ESP32 INA3221', 'bench_control_log': 'bench log', 'torcs_telemetry': 'TORCS',
                  'config': 'run config', 'torcs_receiver': 'TORCS receiver'}
 KIND_LABELS = {'measured': 'MEASURED', 'mock': 'MOCK', 'commanded': 'COMMANDED', 'simulated': 'SIMULATED',
@@ -65,6 +67,10 @@ def source_label(source):
     if not source:
         return '-'
     if source.startswith('derived'):
+        if 'MOCK' in source:
+            return 'from MOCK values'
+        if 'TORCS' in source or 'motor and vehicle speed' in source:
+            return 'from TORCS'
         return 'from ESP32' if 'ESP32' in source else 'from bench values'
     return SOURCE_LABELS.get(source, source)
 
@@ -130,7 +136,8 @@ class MainPageModel:
         ('throttle', 'Accelerator', ('vehicle', 'throttle'), '.0f', 100.0, '%'),
         ('brake', 'Brake', ('vehicle', 'brake'), '.0f', 100.0, '%'),
     )
-    DISPLAY_VALUES = ('sop', 'power', 'requested', 'temperature', 'speed', 'motor_power', 'torque', 'pedals')
+    # Cell power moved to the pack-vs-cell panel and motor power to the VEHICLE chip and power plot.
+    DISPLAY_VALUES = ('sop', 'requested', 'temperature', 'speed', 'torque', 'pedals')
     PLOTS = (  # key, title, unit, scale, [(series, label)]
         ('current', 'Cell current', 'A', 1.0, [('cell_current_A', 'measured'), ('requested_A', 'requested')]),
         ('voltage', 'Cell voltage', 'V', 1.0, [('cell_voltage_V', 'measured')]),
@@ -138,6 +145,30 @@ class MainPageModel:
         ('fraction', 'Propulsion', '%', 100.0, [('requested_fraction', 'requested by SOP'),
                                                ('applied_fraction', 'applied by TORCS')]),
     )
+    # Vehicle power plot (two y axes, both "+ = battery discharging"): simulated pack/motor in kW on the
+    # left, the measured cell in W on the right (its own V x I sign flipped for this plot only).
+    POWER_SERIES = (('pack_power_kW', 'SIMULATED pack kW (left)'), ('motor_power_kW', 'SIMULATED motor kW (left)'),
+                    ('cell_discharge_power_W', 'cell W (right)'))
+    # Simulated pack vs physical cell (Page 1 comparison panel): key, label, pack path, pack fmt/scale/unit,
+    # cell path, cell fmt/scale/unit, sign rule for the direction word ('pack' = + discharge, 'cell' = + charge).
+    COMPARISON = (
+        ('power', 'Power', ('vehicle', 'pack_power_kW'), '+.2f', 1.0, 'kW',
+         ('cell', 'power_W'), '+.3f', 1.0, 'W', True),
+        ('voltage', 'Voltage', ('vehicle', 'pack_voltage_V'), '.1f', 1.0, 'V',
+         ('cell', 'voltage_V'), '.3f', 1.0, 'V', False),
+        ('current', 'Current', ('vehicle', 'pack_current_A'), '+.1f', 1.0, 'A',
+         ('cell', 'current_A'), '+.3f', 1.0, 'A', True),
+        ('soc', 'SOC', ('vehicle', 'pack_soc_simulated'), '.2f', 100.0, '%',
+         ('soc', 'cc_soc'), '.2f', 100.0, '%', False),
+        ('energy', 'Regen / charge (run)', ('energy', 'pack_regen_Wh'), '.2f', 1.0, 'Wh',
+         ('energy', 'cell_charge_Wh'), '.4f', 1.0, 'Wh', False),
+    )
+    COMPARISON_NOTES = (
+        'Signs: pack + = discharging (TORCS); cell + = charging (bench). Pack voltage is the model\'s constant '
+        'nominal value, not a measurement.',
+        'The two SOCs belong to different batteries and models: their difference is not an SOC estimation error.',
+        'Energies: the pack total is vehicle scale; the cell total is one cell driven by the scaled, gain-multiplied '
+        'demand after clamps and slew, so the two are not proportional. Page 2 shows the scaling chain.')
 
     @staticmethod
     def _get(snap, path):
@@ -158,7 +189,9 @@ class MainPageModel:
         view['tiles']['fraction']['sub'] = cls.fraction_sub(snap, status)
         view['tiles']['soc']['sub'] = cls.soc_sub(snap)
         view['status'] = {'bench': cls.bench_status(snap, status), 'esp32': cls.esp32_status(snap),
-                          'limiter': cls.limiter_status(snap), 'propulsion': cls.propulsion_status(snap)}
+                          'limiter': cls.limiter_status(snap), 'propulsion': cls.propulsion_status(snap),
+                          'vehicle': cls.vehicle_status(snap, status)}
+        view['comparison'] = cls.comparison(snap, status)
         throttle, brake = view['values']['throttle'], view['values']['brake']
         view['values']['pedals'] = dict(
             throttle, title='Accelerator / brake',
@@ -277,6 +310,77 @@ class MainPageModel:
             return status_chip('warning', 'PROPULSION', 'LIMITED BY SOP',
                                f'{pct} available - battery SOP estimate below the demand')
         return status_chip('good', 'PROPULSION', 'FULL PROPULSION', f'{pct} available')
+
+    @staticmethod
+    def direction_word(value, positive_is_discharge, threshold):
+        """'discharging' / 'charging' / 'idle' from a signed value and its sign convention."""
+        if value is None or not bl._finite(value) or abs(value) < threshold:
+            return 'idle' if value is not None and bl._finite(value) else ''
+        discharging = (value > 0) == positive_is_discharge
+        return 'discharging' if discharging else 'charging'
+
+    @classmethod
+    def comparison(cls, snap, run_status):
+        """Simulated Tesla reference pack (TORCS) next to the physical cell (ESP32), with signs spelled out."""
+        cell_kind = snap['cell']['voltage_V'].get('kind')
+        if cell_kind == 'mock':
+            right = ('MOCK · single-cell stand-in', 'MockBench values, not a measurement of a cell')
+        else:
+            right = ('MEASURED · physical single cell', 'ESP32 INA3221 on the bench; SOC is a Coulomb-count ESTIMATE')
+        left = ('SIMULATED · Tesla Model 3 ref. pack',
+                'TORCS reduced-order model (Tesla-reference parameters), not measured on a real car')
+        rows = []
+        for key, label, ppath, pfmt, pscale, punit, cpath, cfmt, cscale, cunit, signed in cls.COMPARISON:
+            pr, cr = cls._get(snap, ppath) or {}, cls._get(snap, cpath) or {}
+            pv = value_view(pr, pfmt, pscale, punit, run_status)
+            cv = value_view(cr, cfmt, cscale, cunit, run_status)
+            if signed:
+                # pack: 50 W / 0.15 A; cell: 0.02 A (ESP32 offset) x ~4 V = 0.08 W
+                threshold = {'power': (0.05, 0.08), 'current': (0.15, 0.02)}[key]   # kW / W, A / A
+                pv['word'] = cls.direction_word(pr.get('value'), True, threshold[0])
+                cv['word'] = cls.direction_word(cr.get('value'), False, threshold[1])
+            elif key == 'voltage':
+                pv['word'], cv['word'] = 'model nominal (constant)', 'measured' if cell_kind == 'measured' else ''
+            elif key == 'soc':
+                pv['word'], cv['word'] = 'simulated pack energy', 'Coulomb-count estimate'
+            else:
+                pv['word'], cv['word'] = 'into the simulated pack', 'into the cell while charging'
+            rows.append({'key': key, 'label': label, 'pack': pv, 'cell': cv})
+        meta = snap.get('energy', {}).get('meta', {})
+        scope = MathPageModel.scope(snap)
+        energy_note = {'PARTIAL RUN': 'energy totals cover only the data read since the dashboard attached',
+                       'FULL RUN (READING HISTORY)': 'energy totals are still catching up with the run history',
+                       'NO DATA': 'no run data read yet'}.get(scope['text'], 'energy totals cover the whole run')
+        if meta.get('cell_gap_s'):
+            energy_note += f"; cell: {meta['cell_gap_s']:.1f} s in {meta['cell_gaps']} gap(s) not integrated"
+        if meta.get('counter_resets'):
+            energy_note += f"; pack: {meta['counter_resets']} TORCS counter reset(s) bridged"
+        if meta.get('sessions', 0) > 1:
+            energy_note += f"; {meta['sessions']} TORCS sessions summed"
+        return {'left': left, 'right': right, 'rows': rows, 'notes': cls.COMPARISON_NOTES,
+                'energy_scope': scope, 'energy_note': energy_note}
+
+    @staticmethod
+    def vehicle_status(snap, run_status):
+        """DRIVE / REGEN (lift-off or brake-blended) / COAST of the simulated vehicle; never guessed."""
+        v = snap['vehicle']
+        state, source, direction = v.get('drive_state', {}), v.get('regen_source', {}), v.get('direction_inferred', {})
+        if state.get('value') is None:
+            return status_chip('neutral', 'VEHICLE', 'NOT AVAILABLE', state.get('note') or 'no TORCS telemetry')
+        motor = v['motor_power_kW'].get('value')
+        power = f'motor {motor:+.1f} kW' if motor is not None else 'motor power NOT AVAILABLE'
+        way = (f"direction {direction['value']} (INFERRED, no gear telemetry)"
+               if direction.get('value') else 'direction not inferred')
+        if state.get('stale'):
+            text = f"{state['value']} ({'last' if run_status == 'ENDED' else 'stale'})"
+            return status_chip('neutral', 'VEHICLE', text, f"no new TORCS data for {age_text(state.get('age_s'))}")
+        if state['value'] == 'REGEN':
+            kind = source.get('value') or 'UNKNOWN'
+            chip = status_chip('regen', 'VEHICLE', f'REGEN · {kind}', f'{power} · {way}')
+            chip['note'] = source.get('note') or ''      # why this regeneration source (not shown: chip text says it)
+            return chip
+        role = 'drive' if state['value'] == 'DRIVE' else 'neutral'
+        return status_chip(role, 'VEHICLE', state['value'], f'{power} · {way}')
 
     @staticmethod
     def plot_end(snap):
@@ -465,6 +569,37 @@ class MathPageModel:
             reading_row('PSU readback', snap['readback']['psu_current_A'], '+.3f', 1.0, 'A', status)]
 
     @staticmethod
+    def sop_validity_row(r, status):
+        """SOP model validity flag as VALID / NOT VALID (a bool reading, not a number)."""
+        row = reading_row('SOP model', r, '', 1.0, '', status)
+        if row['state'] != 'na':
+            text = 'VALID' if r['value'] is True or r['value'] == 'True' else 'NOT VALID'
+            row['text'] = text
+        return row
+
+    # cell_sop.py reasons, shortened for the row; the code itself stays in the row detail.
+    SOP_REASONS = {'CONSTRAINED_RINT_ESTIMATE': 'Rint model', 'SOC_RESERVE': 'SOC RESERVE',
+                   'VOLTAGE_FLOOR': 'VOLTAGE FLOOR', 'TEMPERATURE_OUTSIDE_ASSUMED_MODEL_RANGE': 'TEMP. RANGE'}
+
+    @classmethod
+    def sop_reason_row(cls, r, status):
+        """What bounds the SOP: normally the Rint estimate; SOC reserve / voltage floor / temperature mean 0."""
+        row = reading_row('SOP limiting reason', r, '', 1.0, '', status)
+        if row['state'] != 'na':
+            row['detail'] = f"{r['value']} (cell_sop.py)"
+            row['text'] = cls.SOP_REASONS.get(r['value'], r['value'])
+        return row
+
+    @staticmethod
+    def ocv_candidate_row(r, status):
+        """The SOP model's OCV candidate: labelled MODEL ESTIMATE, never as a rested OCV measurement."""
+        row = reading_row('Candidate OCV (model)', r, '.3f', 1.0, 'V', status)
+        if row['state'] == 'live':
+            row['kind'] = 'MODEL EST.'
+        row['detail'] = 'MODEL ESTIMATE from the SOP model (CC-SOC on the OCV curve), not a rested OCV measurement'
+        return row
+
+    @staticmethod
     def soc_sop(val, snap, status):
         last = snap['soc'].get('last_ocv_check')
         if last and bl._finite(last.get('ocv_soc')):
@@ -483,6 +618,9 @@ class MathPageModel:
             reading_row('SOP max current', snap['sop']['max_discharge_A'], '.2f', 1.0, 'A', status),
             reading_row('Voltage constraint', snap['sop']['voltage_constraint_A'], '.2f', 1.0, 'A', status),
             reading_row('SOC budget constraint', snap['sop']['soc_budget_constraint_A'], '.1f', 1.0, 'A', status),
+            MathPageModel.sop_validity_row(snap['sop']['model_valid'], status),
+            MathPageModel.sop_reason_row(snap['sop']['reason'], status),
+            MathPageModel.ocv_candidate_row(snap['sop']['ocv_candidate_V'], status),
             reading_row('Propulsion requested', p['requested_fraction'], '.1f', 100.0, '%', status),
             reading_row('Propulsion applied', p['applied_fraction'], '.1f', 100.0, '%', status),
             metric_row('Limited (run)', f"SOP {_pct(lim.get('sop_limited_fraction'))}, limiter state "
@@ -553,7 +691,8 @@ class Page:
 
 class MainPage(Page):
     title = 'Main Battery Dashboard'
-    series = tuple(name for _k, _t, _u, _s, items in MainPageModel.PLOTS for name, _label in items)
+    series = (tuple(name for _k, _t, _u, _s, items in MainPageModel.PLOTS for name, _label in items)
+              + tuple(name for name, _label in MainPageModel.POWER_SERIES))
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -563,13 +702,16 @@ class MainPage(Page):
         self.frame.pack(fill='both', expand=True)
         self._build_tiles()
         middle = tk.Frame(self.frame, bg=THEME['page'])
-        middle.pack(fill='both', expand=True, padx=12, pady=(0, 10))
+        middle.pack(fill='both', expand=True, padx=12, pady=(0, 4))
         left = tk.Frame(middle, bg=THEME['page'], width=480)
         left.pack(side='left', fill='y')
         left.pack_propagate(False)
         self._build_status(left)
         self._build_values(left)
-        self._build_plots(middle)
+        right = tk.Frame(middle, bg=THEME['page'])
+        right.pack(side='left', fill='both', expand=True, padx=(10, 0))
+        self._build_comparison(right)
+        self._build_plots(right)
 
     # ---- widgets
     def _label(self, parent, text='', size=11, color=None, bold=False, bg=None, **kw):
@@ -578,15 +720,15 @@ class MainPage(Page):
 
     def _build_tiles(self):
         row = self.tk.Frame(self.frame, bg=THEME['page'])
-        row.pack(fill='x', padx=12, pady=10)
+        row.pack(fill='x', padx=12, pady=(8, 6))
         self.tiles = {}
         for i, (key, title, *_rest) in enumerate(MainPageModel.TILES):
             row.columnconfigure(i, weight=1, uniform='tiles')
-            box = self.tk.Frame(row, bg=THEME['surface'], padx=16, pady=6)
+            box = self.tk.Frame(row, bg=THEME['surface'], padx=16, pady=3)
             box.grid(row=0, column=i, sticky='nsew', padx=6)
-            widgets = {'title': self._label(box, title.upper(), 11, THEME['ink2'], True, anchor='w'),
+            widgets = {'title': self._label(box, title.upper(), 10, THEME['ink2'], True, anchor='w'),
                        'value': self._label(box, bl.NOT_AVAILABLE, TILE_FONT, bold=True, anchor='w'),
-                       'sub': self._label(box, '', 11, THEME['ink2'], anchor='w'),
+                       'sub': self._label(box, '', 10, THEME['ink2'], anchor='w'),
                        'detail': self._label(box, '', 9, THEME['ink2'], anchor='w', wraplength=380, justify='left')}
             for w in widgets.values():
                 w.pack(fill='x')
@@ -594,17 +736,17 @@ class MainPage(Page):
 
     def _build_status(self, parent):
         self.chips = {}
-        for key in ('bench', 'esp32', 'limiter', 'propulsion'):
-            box = self.tk.Frame(parent, bg=THEME['surface'], padx=12, pady=5)
-            box.pack(fill='x', pady=(0, 5))
+        for key in ('bench', 'esp32', 'limiter', 'propulsion', 'vehicle'):
+            box = self.tk.Frame(parent, bg=THEME['surface'], padx=12, pady=2)
+            box.pack(fill='x', pady=(0, 3))
             top = self.tk.Frame(box, bg=THEME['surface'])
             top.pack(fill='x')
             title = self._label(top, '', 10, THEME['ink2'], True, anchor='w')
             title.pack(side='left')
-            chip = self._label(top, '', 12, bold=True, padx=8)
+            chip = self._label(top, '', 11, bold=True, padx=8)
             chip.pack(side='right')
             detail = self._label(box, '', 9, THEME['ink2'], anchor='w', wraplength=450, justify='left')
-            detail.pack(fill='x', pady=(4, 0))
+            detail.pack(fill='x', pady=(2, 0))
             self.chips[key] = {'title': title, 'chip': chip, 'detail': detail}
 
     def _build_values(self, parent):
@@ -616,8 +758,8 @@ class MainPage(Page):
         for i, key in enumerate(MainPageModel.DISPLAY_VALUES):              # two columns of compact cells
             title = titles[key]
             box.columnconfigure(i % 2, weight=1, uniform='values')
-            cell = self.tk.Frame(box, bg=THEME['surface'], padx=10, pady=2)
-            cell.grid(row=i // 2, column=i % 2, sticky='nsew', padx=(0, 5) if i % 2 == 0 else 0, pady=(0, 5))
+            cell = self.tk.Frame(box, bg=THEME['surface'], padx=10, pady=1)
+            cell.grid(row=i // 2, column=i % 2, sticky='nsew', padx=(0, 5) if i % 2 == 0 else 0, pady=(0, 3))
             self._label(cell, title, 9, THEME['ink2'], anchor='w').pack(fill='x')
             value = self._label(cell, bl.NOT_AVAILABLE, 13, bold=True, anchor='w')
             value.pack(fill='x')
@@ -625,15 +767,53 @@ class MainPage(Page):
             detail.pack(fill='x')
             self.values[key] = {'value': value, 'detail': detail}
 
+    def _build_comparison(self, parent):
+        """Simulated Tesla reference pack (top row) vs physical cell (bottom row), one column per quantity."""
+        tk = self.tk
+        box = tk.Frame(parent, bg=THEME['surface'], padx=10, pady=5)
+        box.pack(fill='x', pady=(0, 6))
+        grid = tk.Frame(box, bg=THEME['surface'])
+        grid.pack(fill='x')
+        for c in range(1, len(MainPageModel.COMPARISON) + 1):
+            grid.columnconfigure(c, weight=1, uniform='cmp')
+        self._label(grid, 'SIMULATED PACK vs PHYSICAL CELL', 9, THEME['ink2'], True, anchor='w').grid(
+            row=0, column=0, sticky='w', padx=(0, 8))
+        for c, (_key, label, *_rest) in enumerate(MainPageModel.COMPARISON, start=1):
+            self._label(grid, label, 9, THEME['ink2'], True, anchor='w').grid(row=0, column=c, sticky='w', padx=4)
+        heads, cells = {}, {}
+        for r, (side, head) in enumerate((('pack', 'left'), ('cell', 'right')), start=1):
+            frame = tk.Frame(grid, bg=THEME['raised'], padx=6, pady=2)
+            frame.grid(row=r, column=0, sticky='nsew', pady=2, padx=(0, 8))
+            heads[head] = (self._label(frame, '', 9, bold=True, bg=THEME['raised'], anchor='w'),
+                           self._label(frame, '', 7, THEME['ink2'], bg=THEME['raised'], anchor='w', wraplength=270,
+                                       justify='left'))
+            for w in heads[head]:
+                w.pack(fill='x')
+            for c, (key, *_rest) in enumerate(MainPageModel.COMPARISON, start=1):
+                frame = tk.Frame(grid, bg=THEME['surface'])
+                frame.grid(row=r, column=c, sticky='nsew', padx=4, pady=2)
+                value = self._label(frame, bl.NOT_AVAILABLE, 12, bold=True, anchor='w')
+                value.pack(fill='x')
+                meta = self._label(frame, '', 7, THEME['dim'], anchor='w', wraplength=170, justify='left')
+                meta.pack(fill='x')
+                cells.setdefault(key, {})[side] = (value, meta)
+        notes = self._label(box, '', 7, THEME['ink2'], anchor='w', justify='left', wraplength=1060)
+        notes.pack(fill='x', pady=(3, 0))
+        energy = self._label(box, '', 7, THEME['dim'], anchor='w', justify='left', wraplength=1060)
+        energy.pack(fill='x')
+        self.comparison = {'heads': heads, 'rows': cells, 'notes': notes, 'energy': energy}
+
     def _build_plots(self, parent):
         import matplotlib
         matplotlib.use('TkAgg')
         from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
         from matplotlib.figure import Figure
-        self.figure = Figure(figsize=(10, 6.4), dpi=100, facecolor=THEME['surface'])
+        self.figure = Figure(figsize=(10, 5.0), dpi=100, facecolor=THEME['surface'])
+        grid = self.figure.add_gridspec(2, 3)
+        slots = [grid[0, 0], grid[0, 1], grid[0, 2], grid[1, 0]]          # existing plots keep their order
         self.axes, self.lines = {}, {}
         for i, (key, title, unit, _scale, items) in enumerate(MainPageModel.PLOTS):
-            ax = self.figure.add_subplot(2, 2, i + 1)
+            ax = self.figure.add_subplot(slots[i])
             ax.set_facecolor(THEME['surface'])
             ax.set_title(f'{title} [{unit}]', color=THEME['ink'], fontsize=10, loc='left')
             ax.tick_params(colors=THEME['ink2'], labelsize=8)
@@ -642,18 +822,47 @@ class MainPage(Page):
             ax.spines['top'].set_visible(False)
             ax.spines['right'].set_visible(False)
             ax.grid(True, color=THEME['grid'], linewidth=0.6)
-            ax.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8)
+            if i == 3:                                   # bottom row only
+                ax.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8)
             for j, (series, label) in enumerate(items):
                 (line,) = ax.plot([], [], color=THEME['series'][j], linewidth=1.6, label=label)
                 self.lines[series] = (line, key)
-            if len(items) > 1:      # legend on the title row, outside the data area
-                ax.legend(loc='lower right', bbox_to_anchor=(1.0, 1.0), ncol=len(items), fontsize=8, frameon=False,
-                          labelcolor=THEME['ink2'], borderaxespad=0.2)
+            if len(items) > 1:      # legend inside the plot (the title row is too narrow at 1600 px)
+                ax.legend(loc='lower left' if key == 'fraction' else 'best', ncol=1 if key == 'fraction' else len(items),
+                          fontsize=7, frameon=True,
+                          facecolor=THEME['surface'],
+                          edgecolor=THEME['surface'], framealpha=0.8, labelcolor=THEME['ink2'], borderaxespad=0.2)
             self.axes[key] = ax
-        self.figure.subplots_adjust(left=0.07, right=0.98, top=0.93, bottom=0.09, hspace=0.42, wspace=0.18)
+        # Vehicle power: simulated pack/motor (kW, left) and the measured cell (W, right), both drawn as
+        # "+ = battery discharging" so drive and regeneration point the same way; REGEN bands shaded.
+        ax = self.figure.add_subplot(grid[1, 1:])
+        right = ax.twinx()
+        for a in (ax, right):
+            a.set_facecolor('none')
+            a.tick_params(colors=THEME['ink2'], labelsize=8)
+            for name, spine in a.spines.items():
+                spine.set_color(THEME['axis'])
+                spine.set_visible(name in ('left', 'bottom', 'right'))
+        ax.set_facecolor(THEME['surface'])
+        ax.grid(True, color=THEME['grid'], linewidth=0.6)
+        ax.axhline(0, color=THEME['axis'], linewidth=0.8)
+        styles = {'pack_power_kW': (ax, THEME['series'][0], '-'), 'motor_power_kW': (ax, THEME['series'][4], ':'),
+                  'cell_discharge_power_W': (right, THEME['series'][1], '-')}
+        handles = []
+        for series, label in MainPageModel.POWER_SERIES:
+            target, color, style = styles[series]
+            (line,) = target.plot([], [], color=color, linestyle=style, linewidth=1.5, label=label)
+            self.lines[series] = (line, 'power')
+            handles.append(line)
+        from matplotlib.patches import Patch
+        handles.append(Patch(facecolor=THEME['regen_band'], alpha=0.25, label='REGEN'))
+        ax.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, -0.30), ncol=4, fontsize=7,
+                  frameon=False, labelcolor=THEME['ink2'], borderaxespad=0.2, handlelength=1.5, columnspacing=1.2)
+        self.axes['power'], self.power_right, self.regen_bands = ax, right, None
+        self.figure.subplots_adjust(left=0.06, right=0.95, top=0.92, bottom=0.17, hspace=0.55, wspace=0.30)
         self.canvas = FigureCanvasTkAgg(self.figure, master=parent)
         self.canvas.get_tk_widget().configure(bg=THEME['surface'], highlightthickness=0)
-        self.canvas.get_tk_widget().pack(side='left', fill='both', expand=True, padx=(10, 0))
+        self.canvas.get_tk_widget().pack(side='top', fill='both', expand=True)
         self.plot_state = None
 
     # ---- refresh
@@ -674,16 +883,42 @@ class MainPage(Page):
             v = view['values'][key]
             widgets['value'].configure(text=f"{v['text']} {v['unit']}".strip() if v['state'] != 'na' else v['text'],
                                        fg=self._color(v['state']))
-            widgets['detail'].configure(text=v['detail'])
+            # one line in these small cells; the header chip already says the run ended
+            widgets['detail'].configure(text=v['detail'].replace('LAST VALUE (run ended)', 'LAST VALUE'))
         for key, widgets in self.chips.items():
             c = view['status'][key]
             widgets['title'].configure(text=c['title'])
             widgets['chip'].configure(text=f"{c['icon']} {c['text']}", bg=THEME[c['role']],
                                       fg=STATUS_TEXT_ON.get(c['role'], '#ffffff'))
             widgets['detail'].configure(text=c['detail'])
+        self._refresh_comparison(view['comparison'])
         if redraw_plots:
             self._redraw(snap, histories, end)
         return view
+
+    def _refresh_comparison(self, cmp):
+        heads = self.comparison['heads']
+        for side, (title, sub) in heads.items():
+            text, note = cmp[side]
+            title.configure(text=text, fg=THEME['series'][0] if side == 'left' else THEME['series'][1])
+            sub.configure(text=note)
+        for row in cmp['rows']:
+            for side in ('pack', 'cell'):
+                v = row[side]
+                value, meta = self.comparison['rows'][row['key']][side]
+                value.configure(text=f"{v['text']} {v['unit']}".strip() if v['state'] != 'na' else v['text'],
+                                fg=self._color(v['state']))
+                word = v.get('word') or ''
+                parts = [word] if v['state'] != 'na' and word else []
+                # compact: the full age/source detail is too long for these cells
+                parts.append({'live': v['kind'], 'stale': f"STALE · {v['kind']}", 'ended': f"LAST VALUE · {v['kind']}",
+                              'na': v['detail']}.get(v['state'], v['kind']))
+                meta.configure(text='  ·  '.join(p for p in parts if p))
+        self.comparison['notes'].configure(text='   '.join(cmp['notes']))
+        scope = cmp['energy_scope']
+        self.comparison['energy'].configure(
+            text=f"{scope['icon']} {scope['text']}: {cmp['energy_note']}",
+            fg=THEME['warning'] if scope['role'] == 'warning' else THEME['dim'])
 
     def _redraw(self, snap, histories, end):
         from live_display import thin_trace
@@ -708,10 +943,39 @@ class MainPage(Page):
                 low, high = min(lows), max(highs)
                 pad = max((high - low) * 0.12, 0.02 * max(abs(high), abs(low), 1e-3), 1e-3)
                 ax.set_ylim(low - pad, high + pad)
-            suffix = '' if status == 'LIVE' else f'  — {status}: last recorded data'
+            suffix = '' if status == 'LIVE' else f'  — {status}'
             ax.set_title(f'{title} [{unit}]{suffix}', color=THEME['ink'] if status == 'LIVE' else THEME['ink2'],
                          fontsize=10, loc='left')
+        self._redraw_power(histories, end, status, window)
         self.canvas.draw_idle()
+
+    def _redraw_power(self, histories, end, status, window):
+        """Two y axes with zero on the same height (symmetric limits); REGEN bands from the motor power."""
+        from live_display import thin_trace
+        ax, right = self.axes['power'], self.power_right
+        peaks = {ax: 0.0, right: 0.0}
+        for series, _label in MainPageModel.POWER_SERIES:
+            line, _ = self.lines[series]
+            points = thin_trace([(h - end, v) for h, v in histories.get(series, []) if v is not None], 800)
+            line.set_data([p[0] for p in points], [p[1] for p in points])
+            line.set_alpha(1.0 if status == 'LIVE' else 0.45)
+            axis = ax if series != 'cell_discharge_power_W' else right
+            if points:
+                peaks[axis] = max(peaks[axis], max(abs(p[1]) for p in points))
+        for a, floor in ((ax, 1.0), (right, 0.5)):
+            limit = max(peaks[a], floor) * 1.15
+            a.set_ylim(-limit, limit)
+        ax.set_xlim(-window, 0)
+        if self.regen_bands is not None:
+            self.regen_bands.remove()
+        motor = [(h - end, v) for h, v in histories.get('motor_power_kW', []) if v is not None]
+        xs = [p[0] for p in motor]
+        mask = [p[1] < -bl.DRIVE_POWER_W / 1000.0 for p in motor]
+        self.regen_bands = ax.fill_between(xs, 0, 1, where=mask, transform=ax.get_xaxis_transform(),
+                                           color=THEME['regen_band'], alpha=0.18, linewidth=0, step='post')
+        suffix = '' if status == 'LIVE' else f'  — {status}'
+        ax.set_title('Power (+ = discharging)' + suffix,
+                     color=THEME['ink'] if status == 'LIVE' else THEME['ink2'], fontsize=10, loc='left')
 
 
 class MathPage(Page):
@@ -740,7 +1004,7 @@ class MathPage(Page):
         self.scaling = self._scaling_panel(self._panel(top, 1, 'POWER SCALING  (latest valid sample)'))
         self.sensing = self._rows_panel(self._panel(top, 2, 'BATTERY SENSING / KCL'), 10)
         soc_box = self._panel(top, 3, 'SOC / SOP VALIDATION')
-        self.soc = self._rows_panel(soc_box, 9)
+        self.soc = self._rows_panel(soc_box, 12)
         self.chips = {}
         for key in ('limiter', 'propulsion'):
             row = tk.Frame(soc_box, bg=THEME['surface'])
@@ -1039,8 +1303,8 @@ class DashboardApp:
         self.data_chip.pack(side='right')
         self.data_detail = tk.Label(bar, bg=THEME['page'], fg=THEME['ink2'], font=('Segoe UI', 10))
         self.data_detail.pack(side='right', padx=10)
+        # Run-change notice: packed only while it is shown, so it takes no height otherwise.
         self.banner = tk.Label(self.root, bg=THEME['page'], fg=THEME['warning'], font=('Segoe UI', 10, 'bold'))
-        self.banner.pack(fill='x', padx=18)
 
     def tick(self):
         """One refresh of the visible page; called by the Tk timer (and directly by tests)."""
@@ -1062,8 +1326,10 @@ class DashboardApp:
         if run_changed:
             self.banner_until = now + 6.0
             self.banner.configure(text=f"New run {snap['run']['name']}: data of {self.last_run} was cleared.")
-        if now > self.banner_until:
+            self.banner.pack(fill='x', padx=18, before=self.notebook)
+        if now > self.banner_until and self.banner.cget('text'):
             self.banner.configure(text='')
+            self.banner.pack_forget()
         self.last_run = snap['run']['name']
         # Redraw at once on a run change, so no plot of the previous run stays on screen.
         redraw = run_changed or now - self.last_plot >= self.plot_ms / 1000.0

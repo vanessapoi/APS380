@@ -39,6 +39,7 @@ class Producer:
             self.write('esp32', f'{T0 - 1:.6f}\t2099-01-01T00:00:00\tHDR,{HDR}\n')
         self.write('telemetry', json.dumps({'kind': 'state', 'state': 'RECEIVING', 'host_qpc_s': T0}) + '\n')
         self.t_ms = 100000
+        self.row_extra = lambda host: {}          # extra TORCS fields per telemetry row (default: none)
 
     def write(self, stream, text):
         with open(self.paths[stream], 'a', encoding='utf-8', newline='') as fh:
@@ -64,7 +65,7 @@ class Producer:
     def event(self, host, name, **fields):
         self.write('control', json.dumps({'host_s': host, 'event': name, **fields}) + '\n')
 
-    def telemetry(self, host, pre_gain, state='ACTIVE', requested=1.0, applied=1.0, soc=0.75, speed=20.0):
+    def telemetry(self, host, pre_gain, state='ACTIVE', requested=1.0, applied=1.0, soc=0.75, speed=20.0, **extra):
         row = {'received_qpc_s': host, 'time_s': host - T0, 'speed_mps': speed, 'throttle': 0.5, 'brake': 0.0,
                'motor_power_W': -pre_gain * 1e5, 'motor_torque_Nm': 50.0, 'motor_radps': 100.0,
                'pack_power_W': 1e4, 'soc': 0.6, 'cell_current_unclamped_A': pre_gain,
@@ -72,13 +73,14 @@ class Producer:
                'sop_max_discharge_A': 5.0, 'vehicle_limit_requested_fraction': requested,
                'vehicle_limit_applied_fraction': applied, 'vehicle_limit_state': state, 'vehicle_limit_error': '',
                'bench_state': 'RUNNING', 'demand_gain': self.config['demand_gain']}
+        row.update(extra)
         self.write('telemetry', json.dumps({'kind': 'sample', 'row': row}) + '\n')
 
     def drive(self, start, seconds, pre_gain=-0.5, gain=2.0, cycle_offset=0.003):
         """ESP32 at 10 Hz, commands at 20 Hz, telemetry at 50 Hz; measured current lags the request by 0.1 s."""
         request = pre_gain * gain
         for k in range(int(seconds * 50)):
-            self.telemetry(start + k * 0.02, pre_gain)
+            self.telemetry(start + k * 0.02, pre_gain, **self.row_extra(start + k * 0.02))
         for k in range(int(seconds * 20)):
             self.cmd(start + k * 0.05 + 0.01, request, request)
         for k in range(1, int(seconds * 10)):

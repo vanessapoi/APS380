@@ -492,12 +492,63 @@ The logs are polled on a background thread every 100 ms.
     - `LIMITED BY SOP` (amber): the SOP model asks for less than 100 %.
     - `BLOCKED BY LIMITER (...)` (red): cut by a fault or communication state, not by the SOP.
     - `NO FEEDBACK`.
-- **Values:** SOP maximum discharge, cell power, requested cell current, temperature (NOT
-  AVAILABLE while the RTD is disabled), speed, motor power, motor torque, accelerator / brake.
-  Each value shows its kind (MEASURED / MOCK / COMMANDED / SIMULATED / COMPUTED / ESTIMATE), its
-  source and its age.
-- **Plots:** cell current (measured and requested), cell voltage, SOC, and propulsion fraction
-  (requested by SOP and applied by TORCS), over the last 120 s.
+  - **VEHICLE:** `DRIVE`, `REGEN · <source>` or `COAST` of the simulated car. Details are below.
+- **Values:** SOP maximum discharge, requested cell current, temperature (NOT AVAILABLE while the
+  RTD is disabled), speed, motor torque, accelerator / brake.
+  - Each value shows its kind (MEASURED / MOCK / COMMANDED / SIMULATED / COMPUTED / ESTIMATE), its
+    source and its age.
+  - Cell power is in the comparison panel; motor power is in the VEHICLE chip and the power plot.
+- **Simulated pack vs physical cell** (panel above the plots): one column per quantity, with the
+  SIMULATED Tesla reference pack in one row and the physical cell in the other.
+  - **Quantities:** power, voltage, current, SOC, and the energy regenerated / charged in this run.
+  - **Pack row:** TORCS reduced-order model with Tesla-reference parameters, not measured on a real
+    car.
+  - **Cell row:** MEASURED (ESP32), or MOCK for a mock run.
+  - **Signs:** each value also says *charging / discharging / idle*, because the conventions differ.
+    The pack is + = discharging (TORCS); the cell is + = charging (bench).
+  - **Voltage:** the pack voltage is the model's constant nominal value, not a measurement.
+  - **SOC:** the two SOCs belong to different batteries and models, so their difference is not an
+    SOC estimation error.
+  - **Energy:** the pack energy is vehicle scale. The cell energy is one cell driven by the scaled,
+    gain-multiplied demand after clamps and slew, so the two are not proportional; Page 2 shows the
+    scaling chain.
+- **Plots:**
+  - cell current (measured and requested), cell voltage, SOC, and propulsion fraction (requested by
+    SOP and applied by TORCS), over the last 120 s;
+  - **power:** simulated pack and motor power (kW, left axis) and the cell (W, right axis). Both are
+    drawn "+ = discharging", so the cell is drawn as −V × I. The zeros are aligned and REGEN
+    intervals are shaded.
+
+**Vehicle state** (`bench_live.classify_drive`):
+- **DRIVE / REGEN / COAST** come from the TORCS motor power, with a ±50 W COAST band (the same as
+  the in-game HUD).
+- **REGEN is split using the motor torque and the vehicle profile, never the brake pedal alone:**
+  - `LIFT-OFF`: no brake pressed, a profile without brake regeneration, or reverse.
+  - `BRAKE-BLENDED`: brake pressed with the accelerator at the neutral point.
+  - `LIFT-OFF + BRAKE-BLENDED`: torque above the lift-off share.
+  - `UNKNOWN`: profile or fields missing.
+- **Direction:** inferred from the signs of motor and vehicle speed, and labelled INFERRED (there
+  is no gear telemetry). It is not inferred below 0.3 m/s.
+- **Missing or stale telemetry:** the state shows `NOT AVAILABLE` or the last state marked
+  stale/last, never a guess.
+
+**Run energy totals** (`bench_live.EnergyTotals`): every record is integrated once, in file order.
+- **Simulated pack:**
+  - `charge_Wh` / `discharge_Wh` are the native cumulative counters, integrated every 2 ms physics
+    step. They already hold energy at the first logged sample.
+  - The run total is the last minus the first value seen, per TORCS session.
+  - A counter decrease is a reset: the segment is closed and a new one starts. Sessions are summed.
+  - Lost packets lose no energy.
+- **Cell:**
+  - V × I from the bench cycles (10 Hz), held to the next cycle.
+  - Steps longer than 0.5 s, or with a missing value or a voltage outside 2.5–4.5 V, are skipped
+    and reported as gaps.
+  - Currents below 0.02 A count as zero.
+  - On the 2026-11-25 15:13 run, the same rule in Ah agrees with the ESP32 firmware's coulomb
+    counters within 0.06 %.
+- **Scope:** the totals follow the run scope of Page 2 (FULL RUN, or PARTIAL RUN when the
+  dashboard attached without `--from-start`).
+- **Resets:** a restarted log file resets the matching total.
 
 **Display rules:**
 - A value is drawn as a live measurement only while it is fresh.
@@ -548,7 +599,7 @@ byte.
 | Current tracking [mA] | N, MAE, RMSE, max, P95 and bias of measured − requested for all valid samples, steady request (held within 50 mA for 1 s) and transient samples. Also measured − applied and applied − requested. Estimated delay (shown only when the best lag is not at the 0/1 s search edge). Labelled a tracking error, not instrument accuracy |
 | Power scaling | Latest valid sample, one row per stage with the change it caused (see below). Plus gain check (median ratio vs configured gain), stage-clamp, e-load-saturation and slew-limited fractions |
 | Battery sensing / KCL | ESP32 CH1/CH2/CH3 and cell voltage (MEASURED, or MOCK in mock runs); KCL residual now and over the run (median, p95); CH1 vs the commanded setpoint (slope, offset; consistency only); pre-arm offsets. BK8500 and PSU readback are NOT AVAILABLE |
-| SOC / SOP validation | CC-SOC; last `OCV CHECK` (difference in %p and qualification, marked an independent estimate, not ground truth); SOP maximum discharge power and current; voltage and SOC-budget constraints; requested and applied propulsion; share of samples limited by SOP vs by the limiter state; limiter and propulsion chips as on Page 1 |
+| SOC / SOP validation | CC-SOC; last `OCV CHECK` (difference in %p and qualification, marked an independent estimate, not ground truth); SOP maximum discharge power and current; voltage and SOC-budget constraints; SOP model validity (VALID / NOT VALID) and limiting reason (Rint model, SOC RESERVE, VOLTAGE FLOOR, TEMP. RANGE; the `cell_sop.py` code in the detail); candidate OCV, labelled MODEL EST. (the OCV curve at the CC-SOC, not a rested OCV measurement); requested and applied propulsion; share of samples limited by SOP vs by the limiter state; limiter and propulsion chips as on Page 1 |
 
 **Power-scaling stages:**
 1. TORCS raw demand: simulated, aligned to the command time.

@@ -408,9 +408,15 @@ re-run in this period.
 **27. Main Battery Dashboard (GUI page 1)**
 - **Purpose:** the main monitoring screen for the final demonstration.
   - Large numbers for SOC, available propulsion, cell voltage and current.
-  - Status chips for bench, ESP32, TORCS limiter and propulsion.
-  - SOP, cell power, temperature, vehicle values and pedals.
-  - Plots of current, voltage, SOC and propulsion fraction.
+  - Status chips for bench, ESP32, TORCS limiter, propulsion, and the vehicle state (DRIVE / REGEN ·
+    lift-off or brake-blended / COAST; direction INFERRED).
+  - Simulated Tesla reference pack vs physical single cell, side by side: power, voltage, current,
+    SOC, and the energy regenerated / charged in this run.
+    - The SIMULATED / MEASURED (or MOCK) rows and the charging/discharging words make the different
+      sign conventions explicit.
+  - SOP, requested current, temperature, speed, torque and pedals.
+  - Plots of current, voltage, SOC, propulsion fraction, and a power plot (simulated pack/motor kW
+    vs cell W, + = discharging, REGEN shaded).
 - **How it runs:** as a separate, read-only Tk process on top of the live data layer (26).
 - **Files:** `bench/battery/bench_dashboard.py`.
 - **Status:** Implemented.
@@ -419,23 +425,23 @@ re-run in this period.
   - The Tk app is tested with a hidden window: run change, close, a 240 s memory run.
   - A chunked replay of the 2026-11-25 14:50 run shows the `FAULT_STALE` block and then full
     propulsion.
+  - `test_bench_comparison.py` (14 tests):
+    - energy totals (first value, counter reset, sessions, gaps);
+    - DRIVE/REGEN classification;
+    - signs and labels, stale / NOT AVAILABLE / PARTIAL RUN;
+    - Tk widgets and memory;
+    - a read-only 2026-11-25 replay, where the pack totals equal the counters.
+  - The cell energy rule agrees with the ESP32 firmware coulomb counters within 0.06 %.
+  - Screens reviewed at 1600×900: live REGEN and DRIVE moments, and an ended run.
 - **Hardware:** not yet used beside a live hardware run.
 - **Limitations:**
   - Needs to run on the bench PC.
-  - Sized for 1600×900 or larger.
-  - A single page.
-- **Future improvements (found in the 2026-11-29 HUD review; not implemented):**
-  - **Simulated Tesla pack vs measured cell, side by side.** Label one column SIMULATED (Tesla
-    pack power, voltage, current, SOC) and the other MEASURED (ESP32 cell).
-    - The data is already logged: `pack_power_W`, `pack_voltage_V`, `pack_current_A` and `soc` are
-      in `telemetry/received.jsonl` and in the live buffer.
-    - The snapshot has `pack_power_kW` and `pack_soc_simulated`; pack voltage and current still
-      need to be added to it.
-  - **Explicit DRIVE / REGEN / COAST state** next to the signed motor power.
-  - **Cumulative regenerated and discharged energy.**
-    - `charge_Wh` and `discharge_Wh` are in `received.jsonl`, but not yet in the live buffer
-      fields.
-  - Motor rpm: in the snapshot but not shown.
+  - Sized for 1600×900 or larger; at 1600×900 the plots are compact.
+  - The pack-vs-cell and energy additions (2026-11-29) use fields already in `received.jsonl`; no
+    new logging.
+  - The REGEN source split depends on the run's `vehicle_profile.json`; without it the source is
+    UNKNOWN.
+  - Motor rpm is in the snapshot but not shown.
 
 **28. Math/Validation GUI (GUI page 2)**
 - **Purpose:** live engineering validation in the dashboard app, as a tab or its own window
@@ -444,6 +450,8 @@ re-run in this period.
   - power scaling stages (gain, clamp, saturation, slew);
   - ESP32 sensing and KCL residual, CH1 vs setpoint;
   - SOC/SOP with `OCV CHECK` points, SOP constraints, and SOP-vs-limiter limiting.
+  - SOP model validity, the SOP limiting reason, and the candidate OCV (labelled MODEL EST.: the OCV
+    curve at the CC-SOC, not a rested measurement).
 - **How it works:** the metrics are computed incrementally by `bench_validation.py` from the one
   log reader, with the offline-analysis definitions.
 - **Files:** `bench/battery/bench_validation.py`, `bench/battery/bench_dashboard.py`.
