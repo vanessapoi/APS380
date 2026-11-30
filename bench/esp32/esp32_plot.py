@@ -254,7 +254,7 @@ class FollowSession:
     any serial port. raw.log lines are '<host perf_counter s>\\t<wall>\\t<protocol line>'.
     """
 
-    def __init__(self, path, period_s=monitor.EXPECTED_PERIOD_S, duration_s=monitor.MAX_DURATION_S):
+    def __init__(self, path, period_s=monitor.EXPECTED_PERIOD_S, duration_s=None):
         self.path = Path(path)
         if not self.path.is_file():
             raise FileNotFoundError(f'No raw.log at {self.path}')
@@ -263,7 +263,7 @@ class FollowSession:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.start = time.perf_counter()
-        self.duration_s = duration_s
+        self.duration_s = duration_s   # None: follow until the window is closed (the bench run has no time limit)
         self.meta = {'follow': str(self.path), 'stop_reason': None}
 
     def elapsed(self):
@@ -273,7 +273,7 @@ class FollowSession:
         with open(self.path, encoding='utf-8') as fh:
             pending = ''
             while not self.stop_event.is_set():
-                if self.elapsed() >= self.duration_s:
+                if self.duration_s is not None and self.elapsed() >= self.duration_s:
                     self.meta['stop_reason'] = 'duration_elapsed'
                     return
                 chunk = fh.readline()

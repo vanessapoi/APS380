@@ -236,5 +236,97 @@ class SafetyGuardTests(unittest.TestCase):
         self.assertEqual(args.port, 'COM4')
 
 
+class FakeLink:
+    """Serial stand-in: returns DATA lines; can stop the session or fail after a number of reads."""
+
+    def __init__(self, session_ref, lines_before_stop=None, fail_after=None, on_read=None):
+        self.session_ref, self.lines_before_stop, self.fail_after, self.on_read = (
+            session_ref, lines_before_stop, fail_after, on_read)
+        self.reads, self.is_open, self.written = 0, True, []
+
+    def write(self, data):
+        self.written.append(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.is_open = False
+
+    def readline(self):
+        self.reads += 1
+        if self.on_read:
+            self.on_read(self.reads)
+        if self.fail_after is not None and self.reads > self.fail_after:
+            raise OSError('device unplugged')
+        if self.lines_before_stop is not None and self.reads >= self.lines_before_stop:
+            self.session_ref[0].stop_event.set()
+        return (data(100 * self.reads) + '\n').encode('ascii')
+
+
+class SessionLifetimeTests(unittest.TestCase):
+    """C-1: the battery bench session has no time limit; the standalone monitor keeps --duration."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.now = [1000.0]
+
+    def clock(self):
+        return self.now[0]
+
+    def advance_hours(self, reads):
+        self.now[0] += 3600.0 if reads % 10 == 0 else 0.1   # every 10th read jumps one hour
+
+    def session(self, until_stopped, duration='60', **link):
+        args = m.parse_args(['--port', 'COM11', '--duration', duration, '--send', 'HDR', '--output-dir', self.tmp.name])
+        ref = [None]
+        fake = FakeLink(ref, on_read=self.advance_hours, **link)
+        ref[0] = m.Session(args, link_factory=lambda port: fake, log=lambda msg: None,
+                           until_stopped=until_stopped, clock=self.clock)
+        return ref[0], fake
+
+    def test_until_stopped_reads_beyond_3600_s_until_stop_event(self):
+        session, fake = self.session(True, lines_before_stop=50)
+        session.read_loop()
+        self.assertGreater(session.elapsed(), 4 * 3600)          # five simulated hours
+        self.assertEqual(session.state.counts['DATA'], 50)       # every line was read, none dropped
+        self.assertEqual(session.meta['stop_reason'], 'operator_stop')
+        self.assertTrue(session.succeeded())
+        self.assertIsNone(session.meta['duration_s'])
+        self.assertTrue(session.meta['until_stopped'])
+        self.assertFalse(fake.is_open)                            # link closed on a normal stop
+
+    def test_until_stopped_ignores_duration_argument(self):
+        session, _ = self.session(True, duration='0.5', lines_before_stop=30)
+        session.read_loop()
+        self.assertEqual(session.state.counts['DATA'], 30)
+        self.assertEqual(session.meta['stop_reason'], 'operator_stop')
+
+    def test_until_stopped_still_ends_on_serial_error(self):
+        session, fake = self.session(True, fail_after=25)
+        session.read_loop()
+        self.assertEqual(session.state.counts['DATA'], 25)
+        self.assertTrue(session.meta['stop_reason'].startswith('serial_error'))
+        self.assertFalse(session.succeeded())
+        self.assertFalse(fake.is_open)
+
+    def test_standalone_session_keeps_its_duration(self):
+        session, _ = self.session(False, duration='3600', lines_before_stop=500)
+        session.read_loop()
+        self.assertEqual(session.meta['stop_reason'], 'duration_elapsed')
+        self.assertEqual(session.state.counts['DATA'], 10)        # stopped at the first one-hour jump
+        self.assertEqual(session.meta['duration_s'], 3600.0)
+        self.assertFalse(session.meta['until_stopped'])
+
+    def test_stop_event_ends_promptly_and_writes_outputs(self):
+        session, _ = self.session(True, lines_before_stop=3)
+        session.read_loop()
+        session.finish()
+        self.assertTrue((Path(self.tmp.name) / 'raw.log').exists())
+        self.assertEqual(session.state.counts['DATA'], 3)
+
+
 if __name__ == '__main__':
     unittest.main()

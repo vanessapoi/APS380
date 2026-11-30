@@ -382,11 +382,17 @@ class Session:
 
     read_loop() may run in a worker thread; readers of `state` must hold `lock`.
     raw.log is written line by line so it survives an abnormal exit.
+
+    until_stopped=True (the battery bench): args.duration is ignored and the session reads until
+    stop_event is set by its owner or the serial link fails. The standalone monitor keeps its
+    bounded --duration. clock is only used for the elapsed time (tests); sample timestamps
+    (host_s) always use time.perf_counter, the clock of the battery bench.
     """
 
-    def __init__(self, args, link_factory=open_link, log=print):
+    def __init__(self, args, link_factory=open_link, log=print, until_stopped=False, clock=time.perf_counter):
         stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
         self.args = args
+        self.until_stopped, self.clock = bool(until_stopped), clock
         self.out_dir = Path(args.output_dir) if args.output_dir else ROOT / '.local' / 'esp32-sessions' / stamp
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.link_factory, self.log = link_factory, log
@@ -394,14 +400,16 @@ class Session:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.sent = []
-        self.start = time.perf_counter()
-        self.meta = {'port': args.port, 'baud': BAUD, 'duration_s': args.duration,
+        self.start = self.clock()
+        self.meta = {'port': args.port, 'baud': BAUD,
+                     'duration_s': None if self.until_stopped else args.duration,
+                     'until_stopped': self.until_stopped,
                      'started': dt.datetime.now().isoformat(timespec='milliseconds'),
                      'listen_only': not (args.send or args.send_at_end),
                      'dtr': False, 'rts': False, 'sent_commands': self.sent, 'stop_reason': None}
 
     def elapsed(self):
-        return time.perf_counter() - self.start
+        return self.clock() - self.start
 
     def _send(self, link, command):
         link.write((command + '\n').encode('ascii'))
@@ -411,7 +419,7 @@ class Session:
 
     def read_loop(self, on_line=None, on_tick=None):
         link = None
-        self.start = time.perf_counter()
+        self.start = self.clock()
         with open(self.out_dir / 'raw.log', 'w', encoding='utf-8', newline='', buffering=1) as raw:
             try:
                 link = self.link_factory(self.args.port)
@@ -424,7 +432,7 @@ class Session:
                     if self.stop_event.is_set():
                         self.meta['stop_reason'] = self.meta['stop_reason'] or 'operator_stop'
                         break
-                    if self.elapsed() >= self.args.duration:
+                    if not self.until_stopped and self.elapsed() >= self.args.duration:
                         self.meta['stop_reason'] = 'duration_elapsed'
                         break
                     data = link.readline()
