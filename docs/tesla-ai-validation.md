@@ -11,6 +11,22 @@ The driver waits for suitable straights and executes this protocol:
 3. Release the accelerator with no brake command to test regeneration.
 4. Use the neutral pedal point and friction brake to stop, isolating friction
    braking from regenerative braking.
+   - **Without brake regeneration (profile v2):** the gate
+     `friction_braking_isolated_from_regeneration` requires near-zero motor power
+     during this stop. Its purpose is to prove that pedal braking is friction-only and
+     does not invent recovered energy.
+   - **With blended brake regeneration (profile v3):** the pedal correctly regenerates
+     by replacing rear friction, so that gate no longer describes correct behaviour. It
+     is replaced by two gates:
+     - `brake_blending_regen_within_rear_friction_request`: the motor regen never exceeds
+       the rear friction torque the pedal requests, computed from the effective car XML.
+       Braking therefore cannot grow, and no energy appears beyond what replaced friction.
+     - `brake_blending_regen_applied_as_designed`: above 2.5 m/s the regen equals
+       min(request, cap) × SOC taper within the 60 kW limit in ≥ 95 % of samples, and
+       energy is recovered when regeneration is expected. This catches a silently
+       disabled feature, and also regeneration above 98 % SOC.
+   - Equal deceleration and stopping distance versus the original model is an A/B
+     property between runs, so it is not checked inside a single run.
 5. Remain stopped for 6 s, then resume following the track at 30 km/h.
 6. Complete the two-lap race without damage or leaving the road.
 

@@ -129,6 +129,321 @@ static int taperChecks(const aps380::EvParameters &legacy)
     return failures ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Blended brake-pedal regeneration.
+//
+// reference::electricStep is a verbatim copy of the kernel before brake regeneration was added
+// (commit b6e63c6). The new kernel is compared against it, not against a re-derivation.
+namespace reference {
+struct Step { double torque, shaftPower, packPower, energyWh; };
+inline Step electricStep(const aps380::EvParameters &p, double energyWh,
+                         double omega, double speed, double throttle,
+                         double dt, bool engaged, double brake = 0.0,
+                         double propulsionFraction = 1.0)
+{
+    const double w = std::fabs(omega);
+    double torque = 0.0;
+    const double available = (std::min)(p.maxTorque, p.maxPower / (std::max)(w, 1.0));
+    if (engaged && energyWh > 0.0 && throttle > p.neutralPedal && brake <= 0.05 && speed < p.maxSpeed) {
+        torque = available * (throttle-p.neutralPedal)/(1.0-p.neutralPedal);
+        if (p.maxSpeedTaper > 0.0)
+            torque *= (std::min)(1.0, (p.maxSpeed - speed) / p.maxSpeedTaper);
+        if (omega >= 0.0)
+            torque *= std::isfinite(propulsionFraction) ?
+                (std::max)(0.0,(std::min)(1.0,propulsionFraction)) : 0.0;
+        if (w > 0.0 && dt > 0.0)
+            torque = (std::min)(torque, (std::max)(0.0, energyWh*3600.0/dt-p.auxiliaryPower)*p.driveEfficiency/w);
+    } else if (engaged && throttle <= p.neutralPedal && speed > 0.0 && energyWh < p.capacityWh) {
+        const double fade = (std::min)(speed / 2.0, 1.0);
+        double regen = (std::min)(p.regenTorque, p.maxRegenPower/(std::max)(w, 1.0))*fade
+            *(1.0-throttle/p.neutralPedal);
+        if (w > 0.0 && dt > 0.0)
+            regen = (std::min)(regen, ((p.capacityWh-energyWh)*3600.0/dt+p.auxiliaryPower)/(p.regenEfficiency*w));
+        torque = omega < 0.0 ? regen : -regen;
+    }
+    double shaft = torque*omega;
+    if (shaft < 0.0 && w > 0.0) {
+        double recovered = (std::min)(-shaft, p.maxRegenPower);
+        if (dt > 0.0)
+            recovered = (std::min)(recovered, ((p.capacityWh-energyWh)*3600.0/dt+p.auxiliaryPower)/p.regenEfficiency);
+        shaft = -recovered;
+        torque = shaft/omega;
+    }
+    double pack = (shaft >= 0.0 ? shaft/p.driveEfficiency : shaft*p.regenEfficiency) + p.auxiliaryPower;
+    if (dt > 0.0)
+        pack = (std::min)(pack, energyWh*3600.0/dt);
+    const double next = (std::max)(0.0, (std::min)(p.capacityWh, energyWh-pack*dt/3600.0));
+    return {torque, shaft, pack, next};
+}
+}
+
+// Brake system of the generated aps380-model3-rwd car XML (TORCS: coeff = diameter/2 * area * mu,
+// wheel torque = coeff * pressure). Single-speed 9:1, 235/45R18 wheel radius.
+namespace car {
+const double maxPressure = 6000e3, repartition = .6, ratio = 9.0, radius = .4572/2 + .235*.45, mass = 1686.0;
+const double frontCoeffSum = 2 * .32*.5*25e-4*.45, rearCoeffSum = 2 * .335*.5*25e-4*.45;
+}
+
+static bool sameAsReference(const aps380::EvStep &a, const reference::Step &b)
+{
+    return a.torque == b.torque && a.shaftPower == b.shaftPower && a.packPower == b.packPower &&
+           a.energyWh == b.energyWh && a.brakeRegenTorque == 0.0;
+}
+
+// Total braking torque at the wheels (positive = retarding), as TORCS applies it: front friction,
+// rear friction (after any compensation) and motor torque through the 9:1 reduction.
+struct AxleTorques { double front, rearFriction, motor; double total() const { return front + rearFriction + motor; } };
+
+static AxleTorques axleTorques(double brakeCmd, double motorTorque, double appliedBrakeRegen, bool blended)
+{
+    const double pressure = brakeCmd * car::maxPressure;
+    double rearPressure = pressure * (1 - car::repartition);
+    if (blended)
+        rearPressure = aps380::rearPressureAfterBrakeRegen(rearPressure, appliedBrakeRegen, car::rearCoeffSum, car::ratio);
+    return {pressure * car::repartition * car::frontCoeffSum, rearPressure * car::rearCoeffSum,
+            -motorTorque * car::ratio};
+}
+
+struct StopResult { double distance, seconds, regenWh, maxDecelGap, maxTotalGap, minRearFriction; int steps; };
+
+// Point-mass straight-line stop at a fixed pedal, 0.002 s steps, comparing the original model
+// (reference kernel, full friction) with the blended model (new kernel + rear friction
+// compensation) under the same accelerator, brake, speed and SOC. Each model integrates its own
+// trajectory; the decel gap compares them step by step.
+static StopResult stop(aps380::EvParameters p, double kmh, double throttle, double brakeCmd, double soc, bool blended)
+{
+    const double dt = .002, radPerMps = car::ratio / car::radius;
+    double v = kmh / 3.6, x = 0, energy = soc * p.capacityWh, t = 0;
+    StopResult r = {0, 0, 0, 0, 0, 1e9, 0};
+    double regen = 0;
+    while (v > .01 && t < 120) {
+        const double omega = v * radPerMps;
+        const double request = aps380::rearFrictionRequestMotorNm(brakeCmd, car::maxPressure, car::repartition,
+                                                                  car::rearCoeffSum, car::ratio);
+        double motor, applied = 0, next;
+        if (blended) {
+            const auto s = aps380::electricStep(p, energy, omega, v, throttle, dt, true, brakeCmd, 1.0, request);
+            motor = s.torque; applied = s.brakeRegenTorque; next = s.energyWh;
+            regen += (std::max)(0.0, -s.packPower) * dt / 3600;
+        } else {
+            const auto s = reference::electricStep(p, energy, omega, v, throttle, dt, true, brakeCmd);
+            motor = s.torque; next = s.energyWh;
+            regen += (std::max)(0.0, -s.packPower) * dt / 3600;
+        }
+        const AxleTorques axle = axleTorques(brakeCmd, motor, applied, blended);
+        r.minRearFriction = (std::min)(r.minRearFriction, axle.rearFriction);
+        const double road = .5*1.2*.23*2.22*v*v + .012*car::mass*9.81;
+        const double decel = axle.total() / car::radius / car::mass + road / car::mass;
+        v -= decel * dt;
+        x += v * dt;
+        t += dt;
+        energy = next;
+        ++r.steps;
+    }
+    r.distance = x; r.seconds = t; r.regenWh = regen;
+    return r;
+}
+
+static int brakeRegenChecks(const aps380::EvParameters &legacy)
+{
+    const int checksBefore = checks, failedBefore = failures;
+    aps380::EvParameters p = legacy;                      // the v3 profile values
+    p.brakeRegenMaxTorque = 100.0;
+    p.brakeRegenSocTaperStart = .90;
+    p.brakeRegenSocTaperEnd = .98;
+    check(legacy.brakeRegenMaxTorque == 0.0, "struct default: brake regeneration disabled");
+
+    // Request conversion: rear friction torque of the pedal, expressed at the motor.
+    const double full = aps380::rearFrictionRequestMotorNm(1, car::maxPressure, car::repartition, car::rearCoeffSum, car::ratio);
+    check(near(full, 6000e3*.4*car::rearCoeffSum/9, 1e-9) && full > 100.4 && full < 100.6,
+          "request: full pedal = 905 Nm rear axle friction = 100.5 Nm at the motor");
+    check(near(aps380::rearFrictionRequestMotorNm(.35, car::maxPressure, car::repartition, car::rearCoeffSum, car::ratio),
+               .35*full, 1e-9), "request is linear in the pedal");
+    check(aps380::rearFrictionRequestMotorNm(0, car::maxPressure, car::repartition, car::rearCoeffSum, car::ratio) == 0 &&
+          aps380::rearFrictionRequestMotorNm(1, car::maxPressure, car::repartition, car::rearCoeffSum, 0) == 0,
+          "request: no pedal or no reduction ratio gives 0");
+    const double rearP = .35 * car::maxPressure * .4;
+    check(aps380::rearPressureAfterBrakeRegen(rearP, 0, car::rearCoeffSum, 9) == rearP, "compensation: none without regen");
+    check(near(aps380::rearPressureAfterBrakeRegen(rearP, .35*full, car::rearCoeffSum, 9), 0, 1e-6),
+          "compensation: regen equal to the request removes all rear friction");
+    check(near((rearP - aps380::rearPressureAfterBrakeRegen(rearP, 10, car::rearCoeffSum, 9)) * car::rearCoeffSum, 10*9, 1e-9),
+          "compensation: removed rear friction = applied regen x ratio (axle Nm)");
+    check(aps380::rearPressureAfterBrakeRegen(rearP, 2*full, car::rearCoeffSum, 9) == 0, "compensation: never negative");
+
+    // 1) Disabled, or brake pedal 0: identical to the original kernel everywhere.
+    bool disabledSame = true, noPedalSame = true;
+    for (double omega : {-300.0, 0.0, .5, 50.0, 200.0, 500.0, 1000.0, 1700.0})
+        for (double thr : {0.0, .025, .05, .3, 1.0})
+            for (double brake : {0.0, .03, .06, .35, 1.0})
+                for (double energy : {0.0, 20000.0, 45000.0, 49999.0, 50000.0}) {
+                    const double speed = std::fabs(omega) / 26.9, req = full * brake;
+                    disabledSame = disabledSame && sameAsReference(
+                        aps380::electricStep(legacy, energy, omega, speed, thr, .002, true, brake, 1, req),
+                        reference::electricStep(legacy, energy, omega, speed, thr, .002, true, brake));
+                    noPedalSame = noPedalSame && sameAsReference(
+                        aps380::electricStep(p, energy, omega, speed, thr, .002, true, 0, 1, 0),
+                        reference::electricStep(p, energy, omega, speed, thr, .002, true, 0));
+                }
+    check(disabledSame, "disabled: identical to the original model (all pedals, speeds, SOC)");
+    check(noPedalSame, "enabled, brake 0: identical to the original model, lift-off included");
+
+    // 2) Additional regen on top of unchanged lift-off.
+    const double e = 40000;                               // 80 % SOC
+    auto step = [&](double omega, double speed, double thr, double brake, double energy = 40000, double req = -1) {
+        return aps380::electricStep(p, energy, omega, speed, thr, .002, true, brake, 1, req < 0 ? full*brake : req);
+    };
+    auto ref = [&](double omega, double speed, double thr, double brake, double energy = 40000) {
+        return reference::electricStep(p, energy, omega, speed, thr, .002, true, brake);
+    };
+    const auto a = step(200, 7.43, 0, .35);               // 60 kW / 200 rad/s = 300 Nm: not limiting
+    check(near(ref(200, 7.43, 0, .35).torque, -100), "lift-off part: 100 Nm as before");
+    check(near(a.brakeRegenTorque, .35*full) && near(a.torque, -100 - .35*full),
+          "brake 0.35: extra = rear friction request (35.2 Nm), added to lift-off 100 Nm");
+    check(near(a.torque, ref(200, 7.43, 0, .35).torque - a.brakeRegenTorque, 1e-12),
+          "no double counting: new torque = original torque - applied extra");
+    const auto capped = step(500, 18.6, 0, 1);            // 60 kW / 500 rad/s = 120 Nm combined
+    check(near(capped.brakeRegenTorque, 20, 1e-9) && near(capped.shaftPower, -60000, 1e-6),
+          "60 kW combined cap: lift-off 100 + extra 20 Nm at 500 rad/s");
+    const auto noRoom = step(1000, 37.2, 0, 1);           // cap 60 Nm, lift-off already 60
+    check(noRoom.brakeRegenTorque == 0 && noRoom.shaftPower == -60000 &&
+          noRoom.torque == ref(1000, 37.2, 0, 1).torque, "above ~80 km/h no extra: lift-off already at 60 kW");
+    bool neverAbove = true;
+    for (double omega = 1; omega <= 1700; omega += 7)
+        for (double brake : {.06, .35, 1.0})
+            for (double thr : {0.0, .02, .5})
+                neverAbove = neverAbove && step(omega, omega/26.9, thr, brake).shaftPower >= -60000 - 1e-6;
+    check(neverAbove, "combined regen shaft power never exceeds 60 kW");
+    const auto big = step(100, 3.7, 0, 1, e, 500);        // request above the configured cap
+    check(near(big.brakeRegenTorque, 100), "configured brake regen torque cap (100 Nm)");
+    aps380::EvParameters strong = p;
+    strong.brakeRegenMaxTorque = 1000;
+    check(near(-aps380::electricStep(strong, e, 100, 3.7, 0, .002, true, 1, 1, 1000).torque, 404, 1e-9),
+          "combined regen never exceeds the motor torque rating");
+    const auto overlap = step(200, 7.43, .5, .5);         // both pedals: brake override, no lift-off
+    check(ref(200, 7.43, .5, .5).torque == 0 && near(overlap.torque, -.5*full) && near(overlap.brakeRegenTorque, .5*full),
+          "both pedals: no propulsion, no lift-off, extra regen replaces rear friction");
+    const auto aiStop = step(200, 7.43, .05, .35);        // AI friction stop: accelerator at neutral
+    check(ref(200, 7.43, .05, .35).torque == 0 && near(aiStop.torque, -.35*full),
+          "accelerator at neutral: lift-off 0, extra only");
+    const auto partial = step(500, 18.6, .025, 1);        // half lift-off (50 Nm) leaves 70 Nm room
+    check(near(partial.brakeRegenTorque, 70, 1e-9) && near(partial.torque, -120, 1e-9),
+          "partial lift-off: extra fills the remaining combined cap");
+    check(step(200, 7.43, 0, .05).brakeRegenTorque == 0, "brake 0.05 or less: no extra regen");
+    check(aps380::electricStep(p, e, 200, 7.43, 0, .002, false, 1, 1, full).brakeRegenTorque == 0,
+          "not engaged: no extra regen");
+    // The propulsion SOP limiter (fraction, incl. a FAULT_STALE block at 0) and the top-speed
+    // taper act on propulsion only: braking regeneration is the same with or without them.
+    bool independent = true;
+    aps380::EvParameters tapered = p;
+    tapered.maxSpeedTaper = 1.0;
+    for (double fraction : {0.0, .4, 1.0})
+        for (double omega : {200.0, 500.0, 1000.0}) {
+            const auto x = aps380::electricStep(p, e, omega, omega/26.9, 0, .002, true, .6, fraction, .6*full);
+            const auto y = aps380::electricStep(tapered, e, omega, omega/26.9, 0, .002, true, .6, 1.0, .6*full);
+            const auto z = step(omega, omega/26.9, 0, .6);
+            independent = independent && x.torque == z.torque && x.brakeRegenTorque == z.brakeRegenTorque &&
+                          y.torque == z.torque && y.packPower == z.packPower;
+        }
+    check(independent, "braking regeneration independent of propulsion fraction and top-speed taper");
+
+    // 3) High-SOC taper (extra only); lift-off unchanged at every SOC.
+    const double soc[] = {.85, .90, .94, .97, .98, .99};
+    const double factor[] = {1, 1, .5, .125, 0, 0};
+    bool taperOk = true, liftOffSame = true;
+    for (int i = 0; i < 6; ++i) {
+        const auto s = step(200, 7.43, 0, .35, soc[i]*50000);
+        taperOk = taperOk && near(s.brakeRegenTorque, .35*full*factor[i], 1e-9);
+        liftOffSame = liftOffSame && near(s.torque + s.brakeRegenTorque, ref(200, 7.43, 0, .35, soc[i]*50000).torque, 1e-12);
+    }
+    check(taperOk, "SOC taper: full to 90 %, half at 94 %, 1/8 at 97 %, zero from 98 %");
+    check(liftOffSame, "SOC taper does not change lift-off regeneration");
+    const auto atFull = step(200, 7.43, 0, 1, 50000);
+    check(atFull.brakeRegenTorque == 0 && atFull.torque == 0 && atFull.energyWh <= 50000 && atFull.packPower == 300,
+          "SOC 100 %: no regeneration (only the auxiliary load)");
+    // Energy headroom, isolated from the SOC taper (which would already give 0 above 98 %).
+    aps380::EvParameters noTaper = p;
+    noTaper.brakeRegenSocTaperStart = noTaper.brakeRegenSocTaperEnd = 1.0;
+    // 0.01 Wh headroom in a 1 s step: lift-off alone already uses it, so the extra must be 0.
+    const auto nearlyFull = aps380::electricStep(noTaper, 49999.99, 200, 7.43, 0, 1.0, true, 1, 1, full);
+    const auto nearlyFullRef = reference::electricStep(noTaper, 49999.99, 200, 7.43, 0, 1.0, true, 1);
+    check(nearlyFull.brakeRegenTorque == 0 && nearlyFull.torque == nearlyFullRef.torque &&
+          nearlyFull.energyWh <= 50000, "energy headroom used by lift-off first: no extra, pack not overfilled");
+    // Accelerator at neutral (no lift-off): the extra itself is cut to the headroom.
+    const auto headroom = aps380::electricStep(noTaper, 49999.99, 200, 7.43, .05, 1.0, true, 1, 1, full);
+    check(headroom.brakeRegenTorque > 0 && headroom.brakeRegenTorque < full && near(-headroom.torque, headroom.brakeRegenTorque) &&
+          headroom.energyWh <= 50000 + 1e-9, "energy headroom: extra cut to what the pack can take");
+
+    // 4) Low-speed fade and stopping.
+    // Hand-over to friction: zero at or below 1 m/s, linear to full at 2 m/s. Lift-off keeps its own fade.
+    check(near(step(54, 2.0, 0, .35).brakeRegenTorque, .35*full, 1e-9), "hand-over: full extra at 2 m/s");
+    check(near(step(40, 1.5, 0, .35).brakeRegenTorque, .35*full*.5, 1e-9), "hand-over: half extra at 1.5 m/s");
+    check(step(27, 1.0, 0, .35).brakeRegenTorque == 0 && step(13, .5, 0, .35).brakeRegenTorque == 0,
+          "hand-over: no extra at or below 1 m/s (friction finishes the stop)");
+    check(sameAsReference(step(13, .5, 0, .35), ref(13, .5, 0, .35)), "below 1 m/s: original result incl. lift-off fade");
+    check(sameAsReference(step(.2, .006, .05, .5), ref(.2, .006, .05, .5)),
+          "standstill hold with slight rocking: original result (friction holds)");
+    check(step(0, 0, 0, 1).brakeRegenTorque == 0, "standstill: no extra regen");
+
+    // 5) Reverse rotation excluded (the reverse gear is a separate task).
+    for (double omega : {-50.0, -500.0})
+        check(sameAsReference(step(omega, std::fabs(omega)/26.9, 0, 1), ref(omega, std::fabs(omega)/26.9, 0, 1)),
+              "rolling backwards: no extra regen, original result");
+
+    // 6) Power and energy consistency of the blended step (cell current demand follows pack power).
+    const auto c = step(300, 11.15, 0, .6);
+    check(near(c.shaftPower, c.torque*300, 1e-9), "shaft power = total regen torque x omega");
+    check(near(c.packPower, c.shaftPower*.85 + 300, 1e-9), "pack power = shaft x regen efficiency + auxiliary");
+    check(near((e - c.energyWh)*3600/.002, c.packPower, 1e-3), "energy step consistent with pack power");
+
+    // 7) Actual applied vs requested; friction compensation uses the actual value.
+    const auto limitedStep = step(500, 18.6, 0, 1);       // request 100.5, applied 20
+    const AxleTorques before = axleTorques(1, ref(500, 18.6, 0, 1).torque, 0, false);
+    const AxleTorques after = axleTorques(1, limitedStep.torque, limitedStep.brakeRegenTorque, true);
+    check(limitedStep.brakeRegenTorque < full - 1, "limits: applied extra (20 Nm) below the request (100.5 Nm)");
+    check(near(after.total(), before.total(), 1e-6), "limited: total braking torque unchanged (friction fills the rest)");
+    check(near(before.rearFriction - after.rearFriction, limitedStep.brakeRegenTorque*9, 1e-6),
+          "limited: rear friction reduced by applied extra x 9, not by the request");
+    check(after.front == before.front, "front friction never changes");
+    bool totalSame = true, rearNeverNegative = true;
+    double worst = 0;
+    for (double omega = 0; omega <= 1700; omega += 13)
+        for (double thr : {0.0, .02, .05, .5})
+            for (double brake : {.06, .2, .35, .7, 1.0})
+                for (double s : {.5, .8, .92, .96, .99}) {
+                    const double speed = omega / 26.9;
+                    const auto n = step(omega, speed, thr, brake, s*50000);
+                    const auto o = ref(omega, speed, thr, brake, s*50000);
+                    const AxleTorques A = axleTorques(brake, o.torque, 0, false);
+                    const AxleTorques B = axleTorques(brake, n.torque, n.brakeRegenTorque, true);
+                    worst = (std::max)(worst, std::fabs(A.total() - B.total()));
+                    totalSame = totalSame && std::fabs(A.total() - B.total()) <= 1e-6 * (std::max)(1.0, A.total());
+                    rearNeverNegative = rearNeverNegative && B.rearFriction >= 0;
+                }
+    std::printf("blending: worst total braking torque difference over the grid %.3g Nm\n", worst);
+    check(totalSame, "same accelerator/brake/speed/SOC: blended total braking = original (lift-off included)");
+    check(rearNeverNegative, "rear friction never negative");
+
+    // 8) Straight-line stops, original vs blended model.
+    struct Case { const char *name; double kmh, thr, brake, soc; } cases[] = {
+        {"50 km/h, lift-off + brake 0.35 (human)", 50, 0, .35, .8},
+        {"50 km/h, accelerator neutral + brake 0.35 (AI friction stop)", 50, .05, .35, .8},
+        {"100 km/h, lift-off + brake 0.8", 100, 0, .8, .8},
+        {"50 km/h, brake 0.35, SOC 95 %", 50, 0, .35, .95},
+        {"50 km/h, both pedals 0.5", 50, .5, .5, .8}};
+    for (const Case &k : cases) {
+        const StopResult o = stop(p, k.kmh, k.thr, k.brake, k.soc, false);
+        const StopResult n = stop(p, k.kmh, k.thr, k.brake, k.soc, true);
+        std::printf("stop %-62s original %.3f m %.3f s %.2f Wh | blended %.3f m %.3f s %.2f Wh\n",
+                    k.name, o.distance, o.seconds, o.regenWh, n.distance, n.seconds, n.regenWh);
+        check(std::fabs(o.distance - n.distance) < 1e-3, "stop: same stopping distance (within 1 mm)");
+        check(o.steps == n.steps, "stop: same stopping time (same number of steps)");
+        check(n.regenWh >= o.regenWh - 1e-9, "stop: blended recovers at least as much energy");
+        check(n.minRearFriction >= 0, "stop: rear friction stays non-negative");
+    }
+    std::printf("%d brake regeneration checks, %d failed\n", checks - checksBefore, failures - failedBefore);
+    return failures ? 1 : 0;
+}
+
 int main()
 {
     const aps380::EvParameters p = {404, 202000, 60000, 100, .92, .85, 300, 50000, 355, 62.5, .05};
@@ -172,5 +487,6 @@ int main()
     const auto lowRpmEmpty = aps380::electricStep(p, .001, .5, .1, 1, 1, true);
     assert(lowRpmEmpty.shaftPower == 0 && lowRpmEmpty.packPower <= 3.60001);
     std::cout << "18 EV kernel checks passed\n";
-    return taperChecks(p);
+    const int taper = taperChecks(p);
+    return brakeRegenChecks(p) | taper;
 }

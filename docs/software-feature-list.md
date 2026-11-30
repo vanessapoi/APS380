@@ -29,7 +29,7 @@ re-run in this period.
 |---|---|---|---|---|
 | 1 | Reduced-order EV powertrain in TORCS | Implemented, Experimental | Yes | Used in HIL runs |
 | 2 | Lift-off regenerative braking | Implemented | Yes | Yes (11/25) |
-| 3 | Brake-pedal regenerative braking | **Missing** | – | – |
+| 3 | Brake-pedal regenerative braking (blended, profile v3) | Implemented | Yes | No (simulation and mock only) |
 | 4 | Reverse gear | **Missing** | – | – |
 | 5 | TORCS live telemetry (UDP 50 Hz) and report | Implemented | Yes | Yes (11/25) |
 | 6 | Driver inputs (G29, keyboard, AI) | Implemented | Yes | G29 yes (11/25) |
@@ -95,14 +95,42 @@ re-run in this period.
   - Not limited at high SOC (see 23).
 - **Remaining:** none for lift-off regeneration.
 
-**3. Brake-pedal regenerative braking — Missing**
-- The brake pedal only applies friction braking and blocks propulsion above 5 % pedal. It adds no
-  regeneration (`aps380_ev.h`).
-- **Remaining:**
-  - Add brake-proportional regeneration within the existing torque and power limits.
-  - Add C++ tests.
-  - Rebuild TORCS and run `scripts/validate_vehicle_power.py`.
-  - Bench effect is limited by the +1 A charge ceiling.
+**3. Brake-pedal regenerative braking (blended)**
+- **Purpose:** extra regeneration from the brake pedal that replaces part of the rear friction
+  brake. Total braking stays the same.
+- **Files:**
+  - `aps380_ev.h`: kernel, request and compensation helpers.
+  - `engine.cpp`: XML keys. `simu.cpp`: rear pressure compensation. `brake.cpp`: shared
+    repartition.
+  - `profiles/tesla_model3_rwd.json` (v3); `tesla_model3_rwd_v2.json` is the unchanged v2.
+  - `configure_tesla.py`, `run_ev.py` (configuration audit), `run_tesla_ai.py` (blending gates).
+- **Status:** Implemented (details in `docs/tesla-experiment.md`).
+  - Lift-off regeneration is unchanged.
+  - Absent key = disabled = the v2 behaviour.
+- **Tests:**
+  - `ev_kernel_test.cpp`: 66 brake-regeneration checks against a copy of the previous kernel.
+  - `test_brake_blending.py`: 10 tests.
+- **Verified (simulation and mock only):**
+  - TORCS AI A/B v2 vs v3: same stop time and distance within 9 mm.
+  - High-SOC runs: SOC 0.95 gives about half the extra regeneration; SOC 0.99 is identical
+    to v2.
+  - Keyboard mock stop from 17 km/h: same stop time and distance. ABS did not act; it works only
+    above 10 m/s.
+  - TORCS straight-line brake tests from 50 and 100 km/h, v2 vs v3 (test-only driver):
+    - stop distance within 0.08 %;
+    - with a test brake pressure that locks wheels, ABS activity, slip and stopping distance
+      were identical.
+  - The stock brake system cannot lock a wheel, so ABS does not intervene.
+  - `validate_vehicle_power.py` PASS.
+  - Mock bench replay: no charge request above +1 A.
+- **Hardware:** not tested on the battery bench.
+- **Limitations:**
+  - Braking on a curve and G29 driving not yet tested.
+  - No extra regeneration above about 80 km/h, because lift-off already uses the shared 60 kW.
+  - The SOC taper uses the vehicle-model pack SOC, not the measured cell SOC.
+  - The telemetry CSV has no separate brake-regeneration column. Brake-pedal regeneration is the
+    negative motor torque while `brake > 0.05`.
+- **Remaining:** a G29 drive and a hardware bench run.
 
 **4. Reverse gear — Missing**
 - Electric cars are forced to gear 1 every step (`simu.cpp`, "Forward-only experiment").

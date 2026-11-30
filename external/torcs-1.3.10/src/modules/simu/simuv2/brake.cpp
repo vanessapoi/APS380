@@ -70,10 +70,10 @@ void SimBrakeSystemReConfig(tCar *car)
 }
 
 
-void SimBrakeSystemUpdate(tCar *car)
+// Effective front share of the brake pressure, including the driver's repartition clicks.
+tdble SimBrakeRepartition(tCar *car)
 {
 	tBrakeSyst	*brkSyst = &(car->brkSyst);
-	tdble	ctrl = car->ctrl->brakeCmd;
 	int	brakeRepartitionCmd = car->ctrl->brakeRepartitionCmd;
 
 	// Check boundaries of allowed adjustment, adjust if out of bounds
@@ -90,6 +90,14 @@ void SimBrakeSystemUpdate(tCar *car)
 	} else if (repartition < 0.0) {
 		repartition = 0.0;
 	}
+	return repartition;
+}
+
+void SimBrakeSystemUpdate(tCar *car)
+{
+	tBrakeSyst	*brkSyst = &(car->brkSyst);
+	tdble	ctrl = car->ctrl->brakeCmd;
+	tdble	repartition = SimBrakeRepartition(car);
 
 	ctrl *= brkSyst->coeff;
 	car->wheel[FRNT_RGT].brake.pressure = car->wheel[FRNT_LFT].brake.pressure = ctrl * repartition;

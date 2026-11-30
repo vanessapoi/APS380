@@ -47,9 +47,80 @@ combustion cars retain the original engine path. The experimental EV uses:
 - One permanently coupled forward gear; reverse selection is disabled for
   this experiment. The generic simulator retains a 0.001 kg fuel sentinel,
   compensated in configured base mass, for compatibility with its race logic.
-- Lift-off regeneration, fading below 2 m/s, with a shaft power cap. The brake
-  pedal actuates friction brakes. This is an explicit simplified control law,
-  not Tesla's actual firmware or a claim to reproduce its pedal calibration.
+- Lift-off regeneration, fading below 2 m/s, with a shaft power cap. This is an
+  explicit simplified control law, not Tesla's actual firmware or a claim to
+  reproduce its pedal calibration.
+- Blended brake-pedal regeneration (profile v3). The brake pedal still commands
+  the friction brakes. Part of the **rear** friction request is replaced by extra
+  motor regeneration, so the total braking torque is unchanged.
+  - **How:** each physics step:
+    1. The rear-axle friction torque the pedal asks for is converted to motor torque
+       (÷ 9:1 ratio).
+    2. The kernel adds regeneration up to that amount, on top of unchanged lift-off.
+    3. The rear brake pressure is then reduced by exactly the torque the motor
+       **actually** applied, after every limit.
+    - Front friction is never changed. Requires a rear-wheel-drive car.
+  - **Limits on the extra torque:**
+    - 100 Nm configured cap.
+    - Motor torque rating, and the **60 kW combined** regen shaft cap shared with lift-off.
+      Above about 80 km/h lift-off alone already uses 60 kW, so the brake adds no regeneration.
+    - Pack energy headroom.
+    - Forward rotation only.
+    - A low-speed hand-over: zero at or below 1 m/s, full from 2 m/s, so friction
+      alone holds the car and finishes the stop.
+    - A pack-SOC taper: full to 90 %, zero from 98 % (lift-off is not tapered).
+  - **Wherever regeneration is limited, friction supplies the rest.** Braking does
+    not depend on SOC or speed limits.
+  - **SOC:** the vehicle model's pack energy fraction, not the cell SOC measured on the
+    battery bench. The 100 Nm cap and the 90–98 % band are modelling choices, not Tesla
+    calibration.
+  - **XML keys:** `brake regen max torque Nm` (absent or 0 disables it: the v2 behaviour),
+    `brake regen soc taper start` / `end`, and optionally `brake regen zero speed mps` /
+    `full speed mps`.
+  - **Verified so far (simulation and mock only):**
+    - C++ kernel tests against a verbatim copy of the previous kernel:
+      - disabled, or pedal 0: identical;
+      - total braking torque equal for the same accelerator, brake, speed and SOC
+        (worst difference 5e-13 Nm);
+      - the 60 kW cap, the SOC taper, the hand-over and the energy limit all hold.
+    - TORCS AI course, v2 vs v3 car XML:
+      - identical up to the first braking above 1 m/s;
+      - in the 20 km/h friction stop: the same stop time, distance within 9 mm, mean
+        deceleration within 0.1 %;
+      - +1.8 Wh recovered.
+    - A v2 car XML with the new simulator DLL is byte-identical to the old DLL.
+    - Keyboard mock stop from 17 km/h: same stop time and distance. ABS was enabled, but the
+      human driver's ABS acts only above 10 m/s, so it did not intervene.
+    - Mock battery-bench replay: no new charge request above the +1 A bench clamp.
+    - TORCS straight-line brake tests, v2 vs v3 under identical inputs (2026-11-29).
+      - **Setup:** a test-only copy of `aps380_ai` with the same steering, plus the ABS block
+        copied from `human.cpp`. It braked from 50 and 100 km/h on the 353 m straight of
+        g-track-1. The driver copy was not committed.
+      - **Stock brakes** (pedal 0.35–1.0, with and without lift-off):
+        - stop distance within 0.03 m (≤ 0.08 %);
+        - deceleration per speed band identical above 2 m/s;
+        - recovered energy +28 % to +36 % with lift-off, 0 → 15–58 Wh with the accelerator
+          at neutral;
+        - peak combined regen exactly 60 kW.
+      - **The stock brake system cannot lock a wheel:** about 0.4 g at full pedal. ABS never
+        intervened, even at full pedal from 100 km/h.
+      - **ABS stress test:** the brake pressure was raised to 18,000 kPa in a test XML, equally
+        for v2 and v3.
+        - With the human ABS logic: ABS active in 73 % of samples, rear wheels locked 27 % of
+          the time.
+        - Without ABS: rear wheels locked 90 % of the time.
+        - v2 and v3 had identical ABS activity, slip, lock fraction and stopping distance
+          (to the millimetre).
+      - **Below about 0.5 m/s:** the existing lift-off regeneration (unchanged, also in v2)
+        alternates sign as the motor speed crosses zero. The final creep can then differ by
+        about 0.1 s / 3 cm between runs.
+  - **Not yet verified:**
+    - G29 driving;
+    - braking on a curve;
+    - the hardware battery bench.
+  - **Found during validation:** the TORCS car structure is `calloc`'ed, so new kernel
+    parameters must be set explicitly in `engine.cpp`; struct defaults alone do not apply
+    in the simulator.
 - A brake override that prevents positive motor torque with significant brake.
 - A top-speed limit with a linear taper. Propulsion torque is unchanged up to
   `max speed mps − max speed taper mps`. It then falls linearly to zero at `max speed mps`

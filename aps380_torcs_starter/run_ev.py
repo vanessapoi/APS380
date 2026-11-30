@@ -32,6 +32,16 @@ def verify_configuration(path, profile):
               ('Electric Powertrain', 'auxiliary power W'): u['auxiliary_power_W']}
     if 'neutral_pedal' in u:
         checks[('Electric Powertrain', 'neutral pedal')] = u['neutral_pedal']
+    # Blended brake-pedal regeneration (profile v3+). A profile without it must not run with it.
+    for key, name in (('brake_regen_max_torque_Nm', 'brake regen max torque Nm'),
+                      ('brake_regen_soc_taper_start', 'brake regen soc taper start'),
+                      ('brake_regen_soc_taper_end', 'brake regen soc taper end')):
+        if key in u:
+            checks[('Electric Powertrain', name)] = u[key]
+    if 'brake_regen_max_torque_Nm' not in u:
+        item = root.find("section[@name='Electric Powertrain']/attnum[@name='brake regen max torque Nm']")
+        if item is not None and field_number('brake regen max torque Nm', item.get('val')) != 0:
+            raise ValueError('Effective simulator configuration enables brake regeneration the profile does not define')
     for (section, name), expected in checks.items():
         item = root.find(f"section[@name='{section}']/attnum[@name='{name}']")
         finite_number(f'Expected {section}/{name}', expected)

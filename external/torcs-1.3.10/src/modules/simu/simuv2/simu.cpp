@@ -385,9 +385,17 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 			e.evMotorOmega = e.rads;
 			const bool engaged = active && car->transmission.gearbox.gear != 0 &&
 				!(carElt->_state & (RM_CAR_STATE_BROKEN | RM_CAR_STATE_ELIMINATED));
+			// Blended brake regeneration replaces rear friction only (rear-wheel drive), so the request
+			// is the motor-side equivalent of the rear friction torque the pedal asks for.
+			double brakeRegenRequest = 0.0;
+			if (e.ev.brakeRegenMaxTorque > 0.0 && car->transmission.type == TRANS_RWD)
+				brakeRegenRequest = aps380::rearFrictionRequestMotorNm(car->ctrl->brakeCmd, car->brkSyst.coeff,
+					SimBrakeRepartition(car), car->wheel[REAR_RGT].brake.coeff + car->wheel[REAR_LFT].brake.coeff,
+					car->transmission.curOverallRatio);
 			aps380::EvStep step = aps380::electricStep(e.ev, e.evEnergyWh, e.rads,
 				fabs(car->DynGC.vel.x), car->ctrl->accelCmd, active ? SimDeltaTime : 0.0, engaged, car->ctrl->brakeCmd,
-                aps380_live::propulsionLimit(ncar));
+                aps380_live::propulsionLimit(ncar), brakeRegenRequest);
+			e.evBrakeRegenTorque = step.brakeRegenTorque;
 			e.Tq = (tdble)step.torque;
 			e.evPackPower = step.packPower;
 			e.evShaftPower = step.shaftPower;
@@ -405,6 +413,14 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 			SimCarUpdateWheelPos(car);
 			CHECK(car);
 			SimBrakeSystemUpdate(car);
+			if (car->engine.electric && car->engine.evBrakeRegenTorque > 0.0) {
+				// Remove from the rear friction exactly the axle torque the applied extra regeneration
+				// now supplies (actual torque after all limits, not the request).
+				const double rearCoeff = car->wheel[REAR_RGT].brake.coeff + car->wheel[REAR_LFT].brake.coeff;
+				const tdble rear = (tdble)aps380::rearPressureAfterBrakeRegen(car->wheel[REAR_RGT].brake.pressure,
+					car->engine.evBrakeRegenTorque, rearCoeff, car->transmission.curOverallRatio);
+				car->wheel[REAR_RGT].brake.pressure = car->wheel[REAR_LFT].brake.pressure = rear;
+			}
 			CHECK(car);
 			SimAeroUpdate(car, s);
 			CHECK(car);

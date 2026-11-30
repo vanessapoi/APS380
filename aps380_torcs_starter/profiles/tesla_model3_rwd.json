@@ -1,5 +1,5 @@
 {
-  "id": "tesla-model3-2019-srplus-3d1-v2",
+  "id": "tesla-model3-2019-srplus-3d1-v3",
   "name": "Tesla Model 3 2019 Standard Range Plus RWD reference, 3D1 motor",
   "status": "Reduced-order reference; not a validated Tesla digital twin",
   "car_id": "aps380-model3-rwd",
@@ -31,6 +31,9 @@
     "auxiliary_power_W": 300,
     "max_regen_shaft_power_W": 60000,
     "lift_off_torque_Nm": 100,
+    "brake_regen_max_torque_Nm": 100,
+    "brake_regen_soc_taper_start": 0.90,
+    "brake_regen_soc_taper_end": 0.98,
     "initial_soc": 0.8,
     "max_speed_mps": 62.5,
     "motor_inertia_kgm2": 0.08,
@@ -61,6 +64,7 @@
     "The specific year/trim/motor pairing needs VIN or homologation confirmation; do not mix this profile with other Model 3 variants.",
     "Curb mass and tires are reference choices pending an archived year-specific primary source.",
     "Battery usable capacity, efficiency maps, SOC/temperature regen limits and auxiliary load are not established by these sources.",
+    "v3 adds blended brake-pedal regeneration: extra motor regen replaces part of the rear friction brake request, so total braking is unchanged. The 100 Nm extra cap and the 90-98 % pack-SOC taper are modelling choices, not Tesla calibration; lift-off regeneration is unchanged. v2 (tesla_model3_rwd_v2.json) has no brake-pedal regeneration.",
     "Physics uses a borrowed TORCS 3D body and suspension template; appearance and full handling are not a Tesla replica.",
     "The native simulator uses the exact configured values; this does not establish real-car accuracy.",
     "No 18650 current commands or hardware limits are applied to this vehicle-level profile."

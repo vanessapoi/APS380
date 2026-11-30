@@ -56,6 +56,7 @@ typedef struct
     aps380::EvParameters ev;
     double evEnergyWh, evPackPower, evShaftPower, evUsedWh, evRecoveredWh;
     double evLastLogTime, evMotorOmega;
+    double evBrakeRegenTorque; // extra brake-pedal regen actually applied this step (motor Nm)
     int evCollision;
     FILE *evFile;
 } tEngine;

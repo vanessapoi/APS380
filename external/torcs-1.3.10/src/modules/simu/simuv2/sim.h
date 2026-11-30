@@ -78,6 +78,7 @@ extern void SimBrakeUpdate(tCar *car, tWheel *wheel, tBrake *brake);
 extern void SimBrakeSystemConfig(tCar *car);
 extern void SimBrakeSystemReConfig(tCar *car);
 extern void SimBrakeSystemUpdate(tCar *car);
+extern tdble SimBrakeRepartition(tCar *car);
 
 extern void SimAeroConfig(tCar *car);
 extern void SimAeroUpdate(tCar *car, tSituation *s);

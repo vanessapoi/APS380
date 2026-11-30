@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TORCS = ROOT/'external/torcs-1.3.10'
 RUNTIME = TORCS/'runtime'
 PROFILE = ROOT/'aps380_torcs_starter/profiles/tesla_model3_rwd.json'
+# Profile key -> 'Electric Powertrain' XML attribute for blended brake-pedal regeneration.
+BRAKE_REGEN_KEYS = (('brake_regen_max_torque_Nm', 'brake regen max torque Nm'),
+                    ('brake_regen_soc_taper_start', 'brake regen soc taper start'),
+                    ('brake_regen_soc_taper_end', 'brake regen soc taper end'))
 
 
 def section(root, name):
@@ -134,6 +138,11 @@ def configure(runtime=RUNTIME, local=None, existing=None):
               'auxiliary power W': u['auxiliary_power_W'], 'max regen shaft power W': u['max_regen_shaft_power_W'],
               'lift off torque Nm': u['lift_off_torque_Nm'], 'max speed mps': u['max_speed_mps']}
     values['neutral pedal'] = u.get('neutral_pedal', .05)
+    # Blended brake-pedal regeneration (profile v3+). Written only when the profile defines it,
+    # so an older profile produces the original XML and the simulator default (disabled).
+    for key, name in BRAKE_REGEN_KEYS:
+        if key in u:
+            values[name] = u[key]
     for name, value in values.items():
         attribute(electric, name, value)
     write(car, target/f'{car_id}.xml')

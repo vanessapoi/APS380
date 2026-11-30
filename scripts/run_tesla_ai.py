@@ -34,6 +34,70 @@ def longest_interval(rows, predicate):
     return best
 
 
+UNIT_SCALE = {None: 1.0, 'm': 1.0, 'cm2': 1e-4, 'kPa': 1e3}
+
+
+def xml_number(root, path, name):
+    """Numeric attribute of a nested TORCS section path, converted to SI as TORCS does."""
+    node = root
+    for part in path.split('/'):
+        node = node.find(f"section[@name='{part}']")
+        if node is None:
+            raise ValueError(f'Effective car XML lacks section {path}')
+    item = node.find(f"attnum[@name='{name}']")
+    if item is None or item.get('unit') not in UNIT_SCALE:
+        raise ValueError(f'Effective car XML lacks a usable {path}/{name}')
+    return float(item.get('val'))*UNIT_SCALE[item.get('unit')]
+
+
+def brake_blending_model(xml_path):
+    """Rear friction request (motor Nm) per brake command, as simu.cpp computes it from the XML."""
+    root = ET.parse(xml_path).getroot()
+    rear_coeff = sum(xml_number(root, f'Rear {side} Brake', 'disk diameter')*.5*
+                     xml_number(root, f'Rear {side} Brake', 'piston area')*xml_number(root, f'Rear {side} Brake', 'mu')
+                     for side in ('Right', 'Left'))
+    pressure = xml_number(root, 'Brake System', 'max pressure')
+    repartition = xml_number(root, 'Brake System', 'front-rear brake repartition')
+    ratio = xml_number(root, 'Gearbox/gears/1', 'ratio')*xml_number(root, 'Rear Differential', 'ratio')
+    return lambda brake: brake*pressure*(1-repartition)*rear_coeff/ratio
+
+
+def brake_blending_checks(friction, profile, xml_path):
+    """Blended brake regeneration in the friction-stop stage (accelerator at neutral, brake 0.35).
+
+    The extra regeneration may only replace rear friction: it must never exceed the rear friction
+    torque the pedal requests (so total braking cannot grow), and where no limit applies it must
+    equal min(request, cap). Deceleration equality with the original model is an A/B property and is
+    checked by comparing runs, not inside one run."""
+    u, p = profile['unvalidated'], profile['published']
+    request = brake_blending_model(xml_path)
+    cap, start = u['brake_regen_max_torque_Nm'], u['brake_regen_soc_taper_start']
+    end, neutral = u['brake_regen_soc_taper_end'], u.get('neutral_pedal', .05)
+    over, matched, compared, expected_any = [], 0, 0, False
+    for x in friction:
+        w = abs(x['motor_radps'])
+        lift = 0.
+        if x['throttle'] <= neutral and x['longitudinal_mps'] > 0:
+            lift = (min(u['lift_off_torque_Nm'], u['max_regen_shaft_power_W']/max(w, 1.))*
+                    min(abs(x['longitudinal_mps'])/2, 1)*max(0., 1-x['throttle']/neutral))
+        regen = -x['motor_torque_Nm']
+        over.append(regen - lift - request(x['brake']))
+        # Compared above the low-speed hand-over (2 m/s) and without lift-off; the high-SOC taper is
+        # part of the expectation, so at >= 98 % SOC the expected (and required) extra is zero.
+        if x['motor_radps'] > 0 and abs(x['longitudinal_mps']) >= 2.5 and lift == 0:
+            soc_factor = 0. if x['soc'] >= end else (1. if x['soc'] <= start else (end-x['soc'])/(end-start))
+            expected = min(min(request(x['brake']), cap)*soc_factor,
+                           min(p['motor_max_torque_Nm'], u['max_regen_shaft_power_W']/max(w, 1.)))
+            compared += 1
+            matched += abs(regen-expected) <= max(.02, .01*expected)
+            expected_any = expected_any or expected > .02
+    return {'samples': len(friction), 'compared_samples': compared,
+            'max_regen_above_rear_request_Nm': max(over) if over else None,
+            'applied_matches_expected_fraction': matched/compared if compared else None,
+            'regeneration_expected': expected_any,
+            'recovered_Wh': sum(max(-x['pack_power_W'], 0)*x['interval_s'] for x in friction)/3600}
+
+
 def validate_protocol(raw_path, profile_path, driver_path):
     profile, raw = read_ev(raw_path, profile_path)
     verify_configuration(raw_path.with_suffix('.xml'), profile)
@@ -67,8 +131,6 @@ def validate_protocol(raw_path, profile_path, driver_path):
         'hold_50_at_least_10_seconds': holds['hold_50_seconds'] >= 10,
         'lift_off_without_brake_recovers_energy': bool(lift) and all(x['brake'] <= .001 for x in lift) and
              min(x['pack_power_W'] for x in lift) < -1000,
-        'friction_braking_isolated_from_regeneration': bool(friction) and
-             sum(abs(x['motor_power_W']) < 100 for x in friction)/len(friction) >= .95,
         'stopped_at_least_5_seconds': stationary >= 5,
         'course_completed': distance >= driver[0]['track_length_m'],
         'no_post_startup_contacts': audit['post_startup_contact_samples'] == 0,
@@ -76,7 +138,26 @@ def validate_protocol(raw_path, profile_path, driver_path):
         'no_speed_jumps': audit['speed_jump_samples'] == 0,
         'internal_model_consistency': audit['internal_checks_pass'],
         'protocol_completed': driver[-1]['stage'] == 'lap_follow'}
-    result = {'passed': all(checks.values()), 'checks': checks, **holds,
+    blending = None
+    if profile['unvalidated'].get('brake_regen_max_torque_Nm', 0) > 0:
+        # v3+: the brake pedal now also regenerates by replacing rear friction, so the original
+        # "no motor power while friction braking" gate no longer describes correct behaviour. Its
+        # purpose (braking must not create unaccounted regeneration or extra braking force) is kept
+        # by checking that regeneration stays within the rear friction it replaces, and that it is
+        # really applied as designed (not silently absent).
+        blending = brake_blending_checks(friction, profile, raw_path.with_suffix('.xml'))
+        checks['brake_blending_regen_within_rear_friction_request'] = (
+            blending['samples'] > 0 and blending['max_regen_above_rear_request_Nm'] <= .01)
+        checks['brake_blending_regen_applied_as_designed'] = (
+            blending['compared_samples'] >= 10 and blending['applied_matches_expected_fraction'] >= .95 and
+            (blending['recovered_Wh'] > 0 or not blending['regeneration_expected']))
+    else:
+        # Original model: the brake pedal is friction-only. With the accelerator held at the neutral
+        # point, motor power must stay near zero, proving friction braking is isolated from
+        # (lift-off) regeneration and that braking does not invent recovered energy.
+        checks['friction_braking_isolated_from_regeneration'] = (
+            bool(friction) and sum(abs(x['motor_power_W']) < 100 for x in friction)/len(friction) >= .95)
+    result = {'passed': all(checks.values()), 'checks': checks, 'brake_blending': blending, **holds,
               'stopped_seconds': stationary, 'distance_m': distance,
               'duration_s': audit['duration_s'],
               'max_abs_lane_offset_m': max(abs(x['to_middle_m']) for x in driver),
@@ -240,7 +321,9 @@ def main():
                     'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     (batch/'summary.json').write_text(json.dumps(batch_result, indent=2)+'\n')
     report = '# Automated EV course validation\n\n'
-    report += 'Two speed holds, lift-off regeneration, isolated friction braking, a stationary hold, and a complete course are checked from recorded native telemetry.\n\n'
+    report += ('Two speed holds, lift-off regeneration, pedal braking (isolated friction braking for a profile without '
+               'brake regeneration; blended brake regeneration bounded by the rear friction it replaces for v3+), '
+               'a stationary hold, and a complete course are checked from recorded native telemetry.\n\n')
     report += '| Run | 30 km/h hold | 50 km/h hold | Stopped | Net pack energy | Gates |\n| --- | --- | --- | --- | --- | --- |\n'
     for i, result in enumerate(results, 1):
         report += f"| {i} | {result['hold_30_seconds']:.2f} s | {result['hold_50_seconds']:.2f} s | {result['stopped_seconds']:.2f} s | {result['net_pack_Wh']:.3f} Wh | {'Pass' if result['passed'] else 'Fail'} |\n"

@@ -122,6 +122,14 @@ SimEngineConfig(tCar *car)
 		// Linear propulsion taper below max speed (0 = original hard cut).
 		p.maxSpeedTaper = GfParmGetNum(hdle, "Electric Powertrain", "max speed taper mps", NULL, 1.0);
 		p.neutralPedal = GfParmGetNum(hdle, "Electric Powertrain", "neutral pedal", NULL, .05f);
+		// Blended brake-pedal regeneration; absent key = 0 = disabled (original behaviour).
+		p.brakeRegenMaxTorque = MAX(0.0, GfParmGetNum(hdle, "Electric Powertrain", "brake regen max torque Nm", NULL, 0.0));
+		p.brakeRegenSocTaperStart = GfParmGetNum(hdle, "Electric Powertrain", "brake regen soc taper start", NULL, .90f);
+		p.brakeRegenSocTaperEnd = GfParmGetNum(hdle, "Electric Powertrain", "brake regen soc taper end", NULL, .98f);
+		// Set explicitly: the car struct is calloc'ed, so EvParameters member defaults never run here.
+		p.brakeRegenZeroSpeed = GfParmGetNum(hdle, "Electric Powertrain", "brake regen zero speed mps", NULL, 1.0f);
+		p.brakeRegenFullSpeed = GfParmGetNum(hdle, "Electric Powertrain", "brake regen full speed mps", NULL, 2.0f);
+		engine.evBrakeRegenTorque = 0.0;
 		engine.evEnergyWh = p.capacityWh * GfParmGetNum(hdle, "Electric Powertrain", "initial SOC", NULL, .8);
 		engine.evLastLogTime = -1.0;
 		car->fuel = .001f; // Compatibility sentinel; not consumed by the EV branch.
