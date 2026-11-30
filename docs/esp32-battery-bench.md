@@ -640,6 +640,114 @@ byte.
 - **Within a quarter of a milliampere:** P95, medians and offsets, which use 0.5 mA histogram bins.
 - **Within 5×10⁻⁴:** the gain median.
 
+**OCV CHECK display rule (both layouts, 2026-11-29):** only `qualified` and `approximate` checks are
+shown as an OCV-based SOC. An `unqualified` check (not at rest, rest too short, stale, ...) is not
+an SOC check: it is not plotted, and its row reads "not an SOC check" with the reasons in the detail.
+Display only; `ocv_check.py` and the recorded `OCV_CHECK` events are unchanged.
+
+## Three-page dashboard (`--layout 3page`)
+
+The same read-only dashboard with a three-page layout for driving and the demo video
+(`bench/battery/bench_dashboard3.py`). The two-page layout above stays the default and the fallback.
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --layout 3page --from-start
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --layout 3page --run <run folder> --from-start
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --layout 3page --geometry 1920x1080+0+0
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --layout 3page --page2-window --geometry2 1920x1080+1920+0
+```
+
+- All two-page options work. With `--layout 3page`, `--page2-window` shows Pages 2 and 3 in a second
+  window (its own tabs) that shares the one log reader.
+- The window is DPI-aware: `--geometry 1600x900` means 1600×900 physical pixels on a 125 % display.
+  Text and plots scale with the window size given (1.0 at 1600×900, 1.2 at 1920×1080).
+- **Fallback:** close the window and start `bench_dashboard.py` without `--layout`. Both layouts
+  only read the logs, so they can also run side by side, and closing or restarting either does not
+  affect the bench (checked with the mock bench, see below).
+
+**Header (all pages):** RUN MODE and DATA are separate indicators.
+- RUN MODE: `HARDWARE`, `MOCK BENCH` (`--device mock`), or `REPLAY · RECORDED` when the run folder
+  holds `REPLAY.json` (written by `replay_run.py`).
+- DATA: `LIVE` / `STALE` / `WAITING` / `ENDED`. In a replay `LIVE` reads `PLAYBACK` and `STALE`
+  reads `PAUSED`, and measured values are labelled `MEASURED (RECORDED)`.
+- Run name and run time (since the first control record).
+
+**Page 1 — Main** (large numbers for driving and video):
+- Tiles: cell SOC (`CELL SOC (CC ESTIMATE)`: the Coulomb-counted cell SOC, not the pack), available
+  propulsion with the cell SOP in W, speed with the inferred direction, cell temperature (NOT
+  AVAILABLE without a sensor), accelerator/brake bars, DRIVE / REGEN / COAST with the regen source.
+- Simulated Tesla pack and physical test cell cards: power, current and SOC (pack) or voltage
+  (cell), run energy totals. Values are magnitudes with a CHARGING / DISCHARGING / IDLE badge from
+  each source's own sign rule (pack + = discharging, cell + = charging); display only, the logs and
+  the bench keep their signs.
+- Graphs: available propulsion (applied fraction, SOP request, accelerator, limited shading); pack
+  and cell power (+ = discharging, REGEN bands) with accelerator/brake strips on the same time axis.
+- One warning line (the most severe status; the replay notice when there is none) and short status
+  chips (ESP32, TORCS, BENCH, PROPULSION, metrics scope).
+
+**Page 2 — Modeling & Estimation:**
+- CC-SOC, initial SOC and method, last `OCV CHECK` (values only when qualified or approximate),
+  SOC history (cell CC-SOC, simulated pack SOC, OCV points: filled = qualified, hollow =
+  approximate; no corrected curve, no SOC correction).
+- SOP: cell SOP W, requested/applied fraction, share of samples limited by SOP.
+- "Allowed current = min of three": `I_max`, `I_V` (voltage floor), `I_SOC` (reserve budget) as
+  bars. **BINDING** is the smallest of the logged currents (when the run config has no `I_max`, an
+  SOP current below both `I_V` and `I_SOC` is the `I_max` ceiling). The model's own `sop_reason` is
+  shown separately: it says VOLTAGE_FLOOR / SOC_RESERVE only when that constraint is 0 A.
+- The SOP temperature is the configured assumption (25 °C on the bench), not a measurement.
+- Graphs: cell voltage with `V_min` (SOP config; the bench `v_min` limit for older configs) and the
+  model OCV(CC-SOC); SOP current limits; propulsion fraction.
+- The equations as implemented (`cell_soc.CoulombCounter`, `ocv_check.py`, `cell_sop.RintEstimator`,
+  `vehicle_mapping`, `battery_feedback`) and their variables from this run's config (NOT AVAILABLE
+  when the run did not record them, e.g. the 2026-11-25 runs).
+
+**Page 3 — Bench & Electrical:**
+- Current chain of the latest valid sample: TORCS raw → × gain → stage clamp → e-load saturation →
+  slew (setpoint) → measured CH3, with the change per stage and gain/clamp/saturation/slew counters.
+- Graphs: requested / setpoint / measured cell current (+ the TORCS raw and × gain traces), tracking
+  error, KCL residual with the configured tolerance.
+- Tracking metrics (N, MAE, RMSE, P95, max, bias): all valid samples, steady request, transient,
+  discharge request and charge request (split by the request sign, not by the vehicle drive state),
+  measured − applied, applied − requested; delay estimate; metrics scope.
+- ESP32 sensing (CH1 e-load, CH2 PSU, CH3 cell, voltage, CH1 vs setpoint), KCL residual
+  `I_PSU − I_e-load − I_cell`, pre-arm offsets.
+- Instruments: BK8500 setpoint (COMMANDED); BK8500 and PSU readback NOT AVAILABLE; PSU CC setting
+  from the run config (CONFIG: set by hand, not commanded).
+- Data sources: age and LIVE / STALE / PLAYBACK of each stream, bytes skipped at open, invalid lines,
+  reader errors.
+
+**Structure:** `bench_dashboard3.py` reuses `bench_live` (one reader), `bench_validation` (the metrics),
+and the two-page display models (`MainPageModel`, `MathPageModel`). It adds display rules only
+(`run_mode`, `directed`, `binding_constraint`, the OCV rule, `SocEventCounter` for SOC re-anchor and
+clamp events in the control log). Plot histories and the metrics summary are read only when the plots
+are redrawn (every `--plot-ms`), so the 3-page window uses less CPU than the two-page one.
+
+**Replaying a recorded run** (`bench/battery/replay_run.py`): copies a run into a new folder,
+re-timed to this PC's clock, and writes `REPLAY.json` first. The source is only read; the
+destination must be new and outside the source (use a scratch folder, not `.local/battery-bench`).
+Each log keeps its own record order; only host timestamps change. `esp32/summary.json` is copied
+after the last record, so the copy ends as ENDED like the bench.
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/replay_run.py .local/battery-bench/<run> <scratch folder> --start-s 150
+& .\.venv-bench\Scripts\python.exe -B bench/battery/bench_dashboard.py --layout 3page --run <scratch folder> --from-start
+```
+
+**Checked without hardware (2026-11-29):**
+- Unit and hidden-window Tk tests: `test_bench_dashboard3.py` (models, run mode, OCV rule on both
+  layouts, binding constraint, config values, replay tool, tabs, second window, reader error and
+  recovery, run change, memory over 240 s of data).
+- Real-time replay of the 2026-11-25 15:13 run at 1600×900 and 1920×1080: all pages update; values
+  as recorded.
+- Mock bench (`--device mock --demand manual`) with the 3-page window as its own process: killed
+  and restarted while RUNNING, the bench kept running and logging; the two-page fallback ran beside
+  it; the bench exited normally.
+- CPU on the replay (one core, Tk thread and reader together): about 34–37 % for 3 pages versus
+  51–58 % for the two-page window; about 390 MB private memory with `--from-start` on the 19-minute run.
+
+**Not yet checked:** beside a live hardware run (real ESP32 timing, BK8500), on the lab PC's display
+scale, and with TORCS + bench + dashboard on one PC at the same time.
+
 ## Run-to-run SOC continuity
 
 A final driving test spans several bench runs. The Coulomb-counted SOC only continues across

@@ -55,6 +55,7 @@ re-run in this period.
 | 26 | Live data layer for the dashboard (`bench_live.py`) | Implemented | Yes | 11/25 replay only |
 | 27 | Main Battery Dashboard (GUI page 1, `bench_dashboard.py`) | Implemented | Yes | No (11/25 replay only) |
 | 28 | Math/Validation GUI (GUI page 2, `bench_validation.py`) | Implemented | Yes | No (11/25 logs only) |
+| 28a | Three-page dashboard (`bench_dashboard3.py`, `--layout 3page`) and run replay (`replay_run.py`) | Implemented | Yes | No (11/25 replay and mock bench only) |
 | 29 | Existing Tk dashboard `LiveDisplay` (BK8500/mock path) | Implemented | Yes | No (not connected to the ESP32 bench) |
 | 30 | BK8500 driver and BK8500-only live path | Implemented | Yes | Driver: replay tests only |
 | 31 | BK8500 / PSU readback logging in the battery bench | **Missing** | – | – |
@@ -465,6 +466,31 @@ re-run in this period.
   - Metrics cover the data read since the dashboard attached, unless `--from-start` is used. Page 2
     shows the scope: FULL RUN, FULL RUN (READING HISTORY) or PARTIAL RUN.
   - No instrument readback, so ESP32-vs-command is not instrument accuracy.
+  - Since 2026-11-29 an `unqualified` `OCV CHECK` is not plotted and its row reads "not an SOC
+    check" (display only).
+
+**28a. Three-page dashboard and run replay**
+- **Purpose:** the dashboard in three pages for driving and the demo video: Main (large numbers,
+  pack vs cell, propulsion and power graphs), Modeling & Estimation (SOC, OCV CHECK, SOP constraints
+  and binding limit, voltage vs V_min, equations), Bench & Electrical (current chain, tracking,
+  sensing, KCL, setpoint vs readback, data sources). RUN MODE (HARDWARE / MOCK BENCH / REPLAY) is
+  shown apart from DATA (LIVE / STALE / ENDED, PLAYBACK in a replay).
+- **How it works:** `bench_dashboard.py --layout 3page` loads `bench_dashboard3.py`, which reuses
+  `bench_live`, `bench_validation` and the two-page display models and adds display rules only.
+  `replay_run.py` copies a recorded run into a new folder re-timed to the PC clock and marks it with
+  `REPLAY.json`.
+- **Files:** `bench/battery/bench_dashboard3.py`, `bench/battery/replay_run.py`,
+  `bench/battery/bench_dashboard.py` (`--layout`), `bench/battery/test_bench_dashboard3.py`.
+- **Status:** Implemented. The two-page layout stays the default.
+- **Tests:** Mock Tested (unit and hidden-window Tk tests; real-time replay of the 2026-11-25 15:13
+  run; mock bench run with the dashboard killed and restarted while RUNNING).
+- **Hardware:** not yet used beside a live hardware run.
+- **Limitations:**
+  - SOP parameters and the assumed temperature are shown only for runs whose config records them;
+    the 2026-11-25 configs do not, so those variables read NOT AVAILABLE.
+  - The pack-vs-cell cards show magnitudes with direction badges; the signed values are on Page 3
+    and in the logs.
+  - Without `--from-start` the metrics cover only the data read since the window opened (scope chip).
 
 **29. Existing `LiveDisplay`**
 - **Purpose:** Tk dashboard for the BK8500/mock workflows (`--dashboard`).

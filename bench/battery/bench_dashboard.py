@@ -115,6 +115,29 @@ def status_chip(role, title, text, detail=''):
     return {'role': role, 'icon': ICONS[role], 'title': title, 'text': text, 'detail': detail}
 
 
+# OCV CHECK records (ocv_check.py) carry a qualification. Only 'qualified' and 'approximate' results are
+# shown as an OCV-based SOC; an 'unqualified' result (not at rest, rest too short, stale, ...) is not an SOC
+# check and its numbers are hidden. Display only: the record and the OCV CHECK algorithm are unchanged.
+OCV_SHOWN = ('qualified', 'approximate')
+
+
+def ocv_display(rec):
+    """How one OCV CHECK record may be shown: qualification, whether its values may be shown, reasons."""
+    if not rec:
+        return {'qualification': 'NONE', 'show': False, 'ocv_soc': None, 'difference_pp': None, 'reasons': [],
+                'text': 'no OCV CHECK recorded in this run'}
+    q = str(rec.get('qualification') or 'unqualified').lower()
+    reasons = [str(r) for r in rec.get('reasons') or []]
+    ocv, diff = rec.get('ocv_soc'), rec.get('soc_difference_pp')
+    show = q in OCV_SHOWN and bl._finite(ocv)
+    if show:
+        text = f"{diff:+.2f} %p (OCV {ocv * 100:.1f} %)" if bl._finite(diff) else f"OCV {ocv * 100:.1f} %"
+    else:
+        text = 'not an SOC check' + (f" ({', '.join(reasons)})" if reasons else '')
+    return {'qualification': q.upper(), 'show': show, 'ocv_soc': ocv if show else None,
+            'difference_pp': diff if show and bl._finite(diff) else None, 'reasons': reasons, 'text': text}
+
+
 class MainPageModel:
     """Pure transformation of a bench_live snapshot into what Page 1 shows."""
 
@@ -444,8 +467,9 @@ class MathPageModel:
                 'sensing': cls.sensing(val, snap, status), 'soc': cls.soc_sop(val, snap, status),
                 'chips': {'limiter': MainPageModel.limiter_status(snap),
                           'propulsion': MainPageModel.propulsion_status(snap)},
+                # unqualified OCV CHECKs are not SOC checks: not plotted (display rule, see ocv_display)
                 'ocv_points': [(c['host_s'], c['ocv_soc'] * 100) for c in val.get('ocv_checks') or []
-                               if bl._finite(c.get('ocv_soc'))],
+                               if ocv_display(c)['show']],
                 'coverage': (f"{cov.get('valid_tracking_samples', 0)} valid tracking samples, {cov.get('cycles', 0)} "
                              f"ESP32 samples, {cov.get('commands', 0)} commands "
                              + ('since the dashboard attached' if scope['text'] == 'PARTIAL RUN'
@@ -602,12 +626,14 @@ class MathPageModel:
     @staticmethod
     def soc_sop(val, snap, status):
         last = snap['soc'].get('last_ocv_check')
-        if last and bl._finite(last.get('ocv_soc')):
-            diff = last.get('soc_difference_pp')
-            text = (f"{diff:+.2f} %p (OCV {last['ocv_soc'] * 100:.1f} %)" if bl._finite(diff)
-                    else f"OCV {last['ocv_soc'] * 100:.1f} %")
-            ocv = metric_row('Last OCV CHECK', text, str(last.get('qualification') or '').upper(),
+        shown = ocv_display(last)
+        if last and shown['show']:
+            ocv = metric_row('Last OCV CHECK', shown['text'], shown['qualification'],
                              detail='independent estimate from a candidate OCV curve, not ground truth')
+        elif last:
+            ocv = metric_row('Last OCV CHECK', 'not an SOC check', shown['qualification'], state='stale',
+                             detail='UNQUALIFIED (' + (', '.join(shown['reasons']) or 'no reason recorded')
+                                    + '): the OCV-SOC of this check is not shown')
         else:
             ocv = metric_row('Last OCV CHECK', bl.NOT_AVAILABLE, detail='no OCV CHECK recorded in this run')
         lim = val.get('limits') or {}
@@ -1385,6 +1411,10 @@ def parse_args(argv=None):
     ap.add_argument('--from-start', action='store_true',
                     help='read the whole run from its start (default: only the last 4 MB of each log on attach), '
                          'so the Page 2 metrics cover the full run')
+    ap.add_argument('--layout', choices=('2page', '3page'), default='2page',
+                    help='2page: Main + Math / Validation (default); 3page: Main / Modeling & Estimation / '
+                         'Bench & Electrical (bench_dashboard3.py). With 3page, --page2-window shows Pages 2 and 3 '
+                         'in a second window')
     args = ap.parse_args(argv)
     if not 100 <= args.refresh_ms <= 1000:
         ap.error('--refresh-ms must be in [100, 1000]')
@@ -1397,6 +1427,9 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.layout == '3page':
+        import bench_dashboard3                # the three-page layout; the default two-page path is unchanged
+        return bench_dashboard3.run(args)
     backfill = None if args.from_start else 4_000_000
     live = (bl.BenchLive(run_dir=args.run, backfill_bytes=backfill) if args.run
             else bl.BenchLive(root=args.root or bl.DEFAULT_ROOT, backfill_bytes=backfill))
