@@ -259,6 +259,13 @@ class Page1Model:
         temp = bd.value_view(snap['cell']['temperature_C'], '.1f', 1.0, '°C', status)
         tiles['temperature'] = dict(temp, title='CELL TEMPERATURE',
                                     sub=short_state(temp) if temp['state'] != 'na' else 'no sensor in this run')
+        cand = snap['sop'].get('temperature_candidate')
+        if temp['state'] == 'na' and cand:
+            injected = bd.value_view(cand['input_C'], '.1f', 1.0, '°C', status)
+            tiles['temperature'] = dict(injected, title='CELL TEMP · INJECTED (MOCK)',
+                                        sub=(short_state(injected) or 'simulation input, not measured')
+                                        if injected['state'] != 'na' else
+                                        str(cand['status'].get('value') or 'no injected temperature'))
         throttle = bd.value_view(snap['vehicle']['throttle'], '.0f', 100.0, '%', status)
         brake = bd.value_view(snap['vehicle']['brake'], '.0f', 100.0, '%', status)
         tiles['pedals'] = {'title': 'PEDALS', 'throttle': dict(throttle, bar=fraction_of(snap['vehicle']['throttle'])),
@@ -415,6 +422,9 @@ class Page2Model:
         t_assumed = params['policy'].get('sop_temperature_C')
         temperature = (f'T assumed {t_assumed:g} °C (config, not measured)' if bl._finite(t_assumed)
                        else 'T assumed by the SOP model (not measured; value not in this run config)')
+        cand = snap['sop'].get('temperature_candidate')
+        if cand:
+            temperature = candidate_line(cand)
         ocv_model = bd.MathPageModel.ocv_candidate_row(snap['sop']['ocv_candidate_V'], status)
         vmin = sopp.get('minimum_voltage_V')
         if bl._finite(vmin):
@@ -426,7 +436,8 @@ class Page2Model:
         return {'status': status, 'cc': cc, 'initial': init, 'ocv': ocv, 'table': table, 'cards': cards,
                 'constraints': constraints, 'reason': dict(reason, raw=raw_reason), 'validity': validity,
                 'temperature': temperature, 'ocv_model': dict(ocv_model, kind=ocv_model['kind']),
-                'vmin': vmin_line, 'ocv_points': cls.ocv_points(val), 'variables': cls.variables(params, scaling),
+                'vmin': vmin_line, 'ocv_points': cls.ocv_points(val),
+                'variables': cls.variables(params, scaling, cand), 'temperature_candidate': cand,
                 'unified': uni,
                 'policy_text': cls.policy_text(params)}
 
@@ -470,7 +481,7 @@ class Page2Model:
                                                 'losses, auxiliary load, nominal-voltage current, clamps, slew')
 
     @staticmethod
-    def variables(params, scaling=None):
+    def variables(params, scaling=None, cand=None):
         s, pol = params['sop'], params['policy']
         rows = [('r, k_eff', 'pack-to-cell power ratio, cell W per pack W',
                  f"{scaling['ratio']:.3g}, {scaling['k_eff']:.3g}" if scaling else bl.NOT_AVAILABLE),
@@ -488,7 +499,27 @@ class Page2Model:
                  else f"{s['soc_margin_fraction'] * 100:g} %, {s.get('ocv_margin_V', float('nan')) * 1000:g} mV"),
                 ('T', 'assumed temperature (not measured)', _cfg_value(pol.get('sop_temperature_C'), 'g', '°C')),
                 ('gain', 'bench demand gain', _cfg_value(params.get('demand_gain'), 'g'))]
+        if cand:                         # literature-based candidate: R(T) = R_fixed + R_cell,25 k(T)
+            def ohm(key):
+                v = cand[key].get('value')
+                return f'{v * 1000:.1f} mΩ' if bl._finite(v) else bl.NOT_AVAILABLE
+            k = cand['k'].get('value')
+            t = cand['input_C'].get('value')
+            rows[3] = ('R(T)', 'R_fixed + R_cell,25·k(T) (candidate)',
+                       f"{ohm('r_fixed_ohm')} + {ohm('r_cell_ohm')} = {ohm('r_effective_ohm')}")
+            rows[-2] = ('T, k(T)', 'INJECTED (MOCK) temperature; Zatta 2024 ratio',
+                        f'{t:g} °C, ×{k:.3f}' if bl._finite(t) and bl._finite(k) else
+                        f"{cand['status'].get('value') or bl.NOT_AVAILABLE}")
         return rows
+
+
+def candidate_line(cand):
+    """One line for the literature-based temperature SOP candidate (labelled; injected temperature)."""
+    t, k, r = cand['input_C'].get('value'), cand['k'].get('value'), cand['r_effective_ohm'].get('value')
+    status = cand['status'].get('value') or bl.NOT_AVAILABLE
+    head = (f'T {t:.1f} °C INJECTED (MOCK) · k {k:.3f} · R {r * 1000:.1f} mΩ' if all(bl._finite(x) for x in (t, k, r))
+            else f'T SOP NOT EVALUATED: {status}')
+    return f"{head} · supported {cand.get('range_C') or '?'} °C · LITERATURE-BASED CANDIDATE — NOT VALIDATED ON EVE"
 
 
 class Tracking3(bd.MathPageModel):
@@ -521,10 +552,12 @@ class Page3Model:
         sensing = {r['label']: dict(r, kind=recorded(r['kind'], mode)) for r in bd.MathPageModel.sensing(val, snap, status)}
         lim = params['limits']
         psu = lim.get('psu_nominal_A')
+        readback = readback_view(snap, val, mode)
         instruments = [
             dict(bd.reading_row('BK8500 setpoint', snap['currents'].get('eload_setpoint_A'), '.3f', 1.0, 'A', status),
                  detail='e-load setpoint sent by the bench (command, not a measurement)'),
             dict(sensing['BK8500 readback'], label='BK8500 readback'),
+            readback['row'],
             bd.metric_row('PSU CC setting (manual)', _cfg_value(psu, 'g', 'A'), 'CONFIG',
                           detail='set by hand on the PSU and entered in the run config; not commanded'),
             dict(sensing['PSU readback'], label='PSU readback')]
@@ -543,12 +576,46 @@ class Page3Model:
         skipped = sum(v.get('skipped_bytes', 0) for v in snap['health']['files'].values())
         invalid = sum(v.get('invalid_lines', 0) for v in snap['health']['files'].values())
         return {'status': status, 'chain': chain, 'tracking': tracking, 'band_A': band, 'sensing': sensing,
-                'instruments': instruments, 'kcl_tolerance': _cfg_value(tol * 1000 if bl._finite(tol) else None, 'g', 'mA'),
+                'instruments': instruments, 'readback': readback, 'kcl_tolerance': _cfg_value(tol * 1000 if bl._finite(tol) else None, 'g', 'mA'),
                 'kcl_tolerance_A': tol if bl._finite(tol) else None, 'sources': sources,
                 'skipped': f'{skipped / 1e6:.1f} MB' if skipped else '0', 'invalid_lines': invalid,
                 'scope': bd.MathPageModel.scope(snap), 'coverage': val.get('coverage') or {},
                 'scaling': scaling_line(snap, ctx.get('scaling')),
                 'scaling_source': (ctx.get('scaling') or {}).get('source') or 'not recorded'}
+
+
+def _ma(x, fmt='+.1f'):
+    return format(x * 1000, fmt) if bl._finite(x) else '-'
+
+
+def readback_view(snap, val, mode):
+    """BK8500 readback vs ESP32 CH1 for Page 3: one instrument row, a status note and the plot note.
+
+    The row shows the steady-pair mean offset and RMSE (setpoint unchanged for 0.5 s: no timing part).
+    Nothing is shown in place of a missing reading; a command is never shown as the measurement.
+    """
+    rb = snap.get('readback') or {}
+    summary = ((val or {}).get('sensing') or {}).get('bk8500_vs_ch1') or {}
+    status = rb.get('status') or 'NOT ENABLED'
+    label = 'BK8500 − CH1 (steady)'
+    if status == 'NOT ENABLED':
+        note = rb.get('status_note') or 'BK8500 readback not recorded'
+        return {'row': bd.metric_row(label, bl.NOT_AVAILABLE, '', 'na', note), 'status': status, 'note': note,
+                'plot_note': note + '  ·  enable with --eload-readback-hz (bench)'}
+    steady, every = summary.get('steady') or {}, summary.get('all') or {}
+    if steady.get('n'):
+        text = f"{_ma(steady.get('mean_offset_A'))} mA (RMSE {_ma(steady.get('RMSE_A'), '.1f')})"
+        row = bd.metric_row(label, text, recorded('COMPUTED', mode), 'live', 'mean offset and RMSE of steady pairs')
+    else:
+        row = bd.metric_row(label, 'no steady pair yet', '', 'na', 'needs the setpoint unchanged for 0.5 s')
+    sign = (summary.get('sign_check') or {}).get('status', 'NOT_ASSESSED')
+    now = (rb.get('bk8500_minus_ch1_A') or {}).get('value')
+    parts = [f"readback {status}" + (f" ({rb['status_note']})" if status == 'STOPPED' else
+                                     f" {rb.get('rate_hz'):g} Hz" if bl._finite(rb.get('rate_hz')) else ''),
+             f"steady n {steady.get('n', 0)}: MAE {_ma(steady.get('MAE_A'), '.1f')} mA",
+             f"all pairs n {every.get('n', 0)}: RMSE {_ma(every.get('RMSE_A'), '.1f')} mA (incl. timing)",
+             f"sign {sign}", f"now {_ma(now)} mA"]
+    return {'row': row, 'status': status, 'note': '  ·  '.join(parts), 'plot_note': None, 'sign': sign}
 
 
 EQUATIONS = (
@@ -611,7 +678,8 @@ class LiveSource3(bd.LiveSource):
     """The two-page LiveSource plus the run mode, config, scaling, SOC events and extra telemetry series."""
 
     EXTRA_SERIES = {'pack_soc': ('soc', 100.0), 'sop_ocv_candidate_V': ('sop_ocv_candidate_V', 1.0),
-                    'torcs_battery_soc': ('vehicle_limit_battery_soc', 100.0)}
+                    'torcs_battery_soc': ('vehicle_limit_battery_soc', 100.0),
+                    'injected_temperature_C': ('sop_temperature_input_C', 1.0)}
 
     def __init__(self, live, period_s=0.1, threaded=True, validation=None, soc_events=None):
         self.soc_events = soc_events
@@ -677,11 +745,40 @@ def thin(points, n=700):
     return thin_trace(points, n)
 
 
-def set_line(line, history, end, scale=1.0, alpha=1.0):
-    pts = thin([(h - end, v * scale) for h, v in history if v is not None])
-    line.set_data([p[0] for p in pts], [p[1] for p in pts])
+GAP_S = 2.0      # gaps=True: a step longer than this between readings is drawn as a gap
+
+
+def set_line(line, history, end, scale=1.0, alpha=1.0, gaps=False):
+    """Plot a history. gaps=True breaks the line where a value is missing (None, or no reading for more than
+    GAP_S) instead of joining across it."""
+    if not gaps:
+        pts = thin([(h - end, v * scale) for h, v in history if v is not None])
+        line.set_data([p[0] for p in pts], [p[1] for p in pts])
+        line.set_alpha(alpha)
+        return [p[1] for p in pts]
+    segments, current = [], []
+    for h, v in history:
+        if v is None or (current and h - end - current[-1][0] > GAP_S):
+            if current:
+                segments.append(current)
+                current = []
+        if v is not None:
+            current.append((h - end, v * scale))
+    if current:
+        segments.append(current)
+    total = sum(len(s) for s in segments) or 1
+    xs, ys, values = [], [], []
+    for seg in segments:
+        pts = thin(seg, max(2, int(700 * len(seg) / total)))
+        if xs:
+            xs.append(pts[0][0])
+            ys.append(float('nan'))                   # visible gap: no reading in between
+        xs += [p[0] for p in pts]
+        ys += [p[1] for p in pts]
+        values += [p[1] for p in pts]
+    line.set_data(xs, ys)
     line.set_alpha(alpha)
-    return [p[1] for p in pts]
+    return values
 
 
 def autoscale(ax, values, floor=1e-3, pad_frac=0.12):
@@ -786,7 +883,7 @@ class BasePage(bd.Page):
 class Page1Main(BasePage):
     title = '1  Main'
     series = ('applied_fraction', 'requested_fraction', 'throttle', 'brake', 'pack_power_kW', 'motor_power_kW',
-              'cell_discharge_power_W')
+              'cell_discharge_power_W', 'temperature_C', 'injected_temperature_C')
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -903,11 +1000,12 @@ class Page1Main(BasePage):
     def _build_plots(self, parent):
         ui = self.ui
         self.figure_, self.canvas = self.figure(parent, 10.4, 5.9)
-        grid = self.figure_.add_gridspec(3, 1, height_ratios=[1.0, 1.15, 0.36])
+        grid = self.figure_.add_gridspec(4, 1, height_ratios=[1.0, 1.15, 0.36, 0.42])
         self.ax_prop = self.figure_.add_subplot(grid[0])
         self.ax_pow = self.figure_.add_subplot(grid[1], sharex=self.ax_prop)
         self.ax_ped = self.figure_.add_subplot(grid[2], sharex=self.ax_prop)
-        for ax in (self.ax_prop, self.ax_pow, self.ax_ped):
+        self.ax_temp = self.figure_.add_subplot(grid[3], sharex=self.ax_prop)
+        for ax in (self.ax_prop, self.ax_pow, self.ax_ped, self.ax_temp):
             style_axes(ax, ui)
         self.lines = {}
         ax = self.ax_prop
@@ -941,9 +1039,14 @@ class Page1Main(BasePage):
         ax3.set_yticks([0.5, -0.5])
         ax3.set_yticklabels(['accel', 'brake'])
         ax3.axhline(0, color=THEME['axis'], linewidth=0.8)
-        ax3.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8.5)
+        ax3.tick_params(labelbottom=False)
+        ax4 = self.ax_temp
+        self.lines['temperature_C'], = ax4.plot([], [], color=THEME['warning'], linewidth=1.8)
+        self.temp_text = ax4.text(0.5, 0.5, '', transform=ax4.transAxes, ha='center', va='center',
+                                  color=THEME['ink2'], fontsize=9)
+        ax4.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8.5)
         self.bands, self.limited, self.pedal_fills = None, None, []
-        self.figure_.subplots_adjust(left=0.065, right=0.93, top=0.94, bottom=0.08, hspace=0.32)
+        self.figure_.subplots_adjust(left=0.065, right=0.93, top=0.94, bottom=0.08, hspace=0.42)
         self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=ui.px(6), pady=ui.px(6))
 
     # ---- refresh
@@ -1059,6 +1162,25 @@ class Page1Main(BasePage):
                                      linewidth=0, step='post'),
             self.ax_ped.fill_between([p[0] for p in brk], 0, [p[1] for p in brk], color=THEME['serious'],
                                      alpha=0.85 * alpha, linewidth=0, step='post')]
+        temps = set_line(self.lines['temperature_C'], histories.get('temperature_C', []), end, 1.0, alpha, gaps=True)
+        injected = not temps and any(v is not None for _h, v in histories.get('injected_temperature_C', []))
+        if injected:                     # no measured temperature: show the labelled mock input instead
+            temps = set_line(self.lines['temperature_C'], histories.get('injected_temperature_C', []), end, 1.0, alpha,
+                             gaps=True)
+        if temps:
+            from matplotlib.ticker import MaxNLocator
+            self.ax_temp.yaxis.set_major_locator(MaxNLocator(3))
+            autoscale(self.ax_temp, temps, floor=0.5)
+            self.temp_text.set_text('')
+            title = ('Cell temperature [°C]  INJECTED (MOCK), not measured' if injected else
+                     'Cell temperature [°C]  (ESP32 RTD, cell surface)')
+        else:
+            self.ax_temp.set_ylim(0, 1)
+            self.ax_temp.set_yticks([])                     # no axis values without a reading
+            self.temp_text.set_text(bl.NOT_AVAILABLE + '  —  no valid temperature sensor data in this window '
+                                    '(RTD disabled, faulted or out of range)')
+            title = 'Cell temperature [°C]'
+        self.ax_temp.set_title(title + suffix, color=ink, fontsize=10, loc='left', fontweight='bold')
         self.ax_prop.set_xlim(-window, 0)
         self.canvas.draw_idle()
 
@@ -1317,7 +1439,8 @@ class Page2Modeling(BasePage):
                                     bg=THEME['warning'] if c['binding'] not in (None, 'UNKNOWN') else THEME['neutral'],
                                     fg='#0b0b0b' if c['binding'] not in (None, 'UNKNOWN') else '#ffffff')
         r = view['reason']
-        self.reason_chip.configure(text=f"model reason: {r['raw'] if r['raw'] else bl.NOT_AVAILABLE}"[:60])
+        code = re.split(r'[:;]', r['raw'])[0].strip() if r['raw'] else bl.NOT_AVAILABLE   # full text: log / T line
+        self.reason_chip.configure(text=f"model reason: {code}"[:60])
         self.validity_chip.configure(text=f"model: {view['validity']['text']}")
         self.temp_note.configure(text=view['temperature'] + '   ·   ' + (
             f"model OCV {view['ocv_model']['text']} ({view['ocv_model']['kind'] or 'MODEL EST.'})"))
@@ -1377,7 +1500,7 @@ class Page2Modeling(BasePage):
 class Page3Bench(BasePage):
     title = '3  Bench & Electrical'
     series = ('pre_gain_torcs_A', 'demand_raw_A', 'requested_A', 'applied_A', 'cell_current_A', 'tracking_error_A',
-              'kcl_residual_A')
+              'kcl_residual_A', 'bk8500_minus_ch1_A', 'bk8500_minus_ch1_steady_A')
     needs_validation = True
     CHAIN = ('TORCS raw', '× gain', 'Stage clamp', 'E-load sat.', 'Slew (setpoint)', 'Measured CH3')
 
@@ -1441,11 +1564,12 @@ class Page3Bench(BasePage):
         plot = self.card(col, padx=6, pady=4)
         plot.pack(fill='both', expand=True, pady=(ui.px(8), 0))
         self.fig, self.canvas = self.figure(plot, 7.9, 5.3)
-        grid = self.fig.add_gridspec(3, 1, height_ratios=[1.5, 1.0, 0.85])
+        grid = self.fig.add_gridspec(4, 1, height_ratios=[1.45, 0.9, 0.75, 0.75])
         self.ax_c = self.fig.add_subplot(grid[0])
         self.ax_e = self.fig.add_subplot(grid[1], sharex=self.ax_c)
         self.ax_k = self.fig.add_subplot(grid[2], sharex=self.ax_c)
-        for ax in (self.ax_c, self.ax_e, self.ax_k):
+        self.ax_rb = self.fig.add_subplot(grid[3], sharex=self.ax_c)
+        for ax in (self.ax_c, self.ax_e, self.ax_k, self.ax_rb):
             style_axes(ax, ui)
         self.lines = {}
         for series, label, color, width, style in (
@@ -1463,10 +1587,18 @@ class Page3Bench(BasePage):
         self.ax_k.axhline(0, color=THEME['axis'], linewidth=0.8)
         self.tol_lines = [self.ax_k.axhline(float('nan'), color=THEME['warning'], linewidth=0.9, linestyle='--')
                           for _ in range(2)]
-        self.ax_k.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8.5)
-        for ax in (self.ax_c, self.ax_e):
+        self.lines['bk8500_minus_ch1_A'], = self.ax_rb.plot([], [], linestyle='none', marker='o', markersize=2.5,
+                                                            color=THEME['dim'], label='all pairs (incl. timing)')
+        self.lines['bk8500_minus_ch1_steady_A'], = self.ax_rb.plot([], [], linestyle='none', marker='o',
+                                                                   markersize=3.2, color=THEME['pack'],
+                                                                   label='steady setpoint')
+        self.ax_rb.axhline(0, color=THEME['axis'], linewidth=0.8)
+        self.rb_text = self.ax_rb.text(0.5, 0.5, '', transform=self.ax_rb.transAxes, ha='center', va='center',
+                                       color=THEME['ink2'], fontsize=8.5)
+        self.ax_rb.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8.5)
+        for ax in (self.ax_c, self.ax_e, self.ax_k):
             ax.tick_params(labelbottom=False)
-        self.fig.subplots_adjust(left=0.085, right=0.98, top=0.88, bottom=0.09, hspace=0.42)
+        self.fig.subplots_adjust(left=0.085, right=0.98, top=0.9, bottom=0.08, hspace=0.5)
         self.canvas.get_tk_widget().pack(fill='both', expand=True)
 
     def _build_right(self, col):
@@ -1513,7 +1645,12 @@ class Page3Bench(BasePage):
         self.label(kcl, 'residual = I_PSU − I_e-load − I_cell  (CH2 − CH1 − CH3)', 11.5, family='Cambria',
                    bg=THEME['eq_bg'], padx=ui.px(6), pady=ui.px(2)).pack(fill='x', pady=(ui.px(4), ui.px(4)))
         self.kcl_rows = self.rows(kcl, 3, 11, 11.5, None)
-        self.inst_rows, _kind = self._titled_rows(b, 'Instruments  (setpoint ≠ measurement)', 4)
+        inst = self.card(b, padx=12, pady=8)
+        inst.pack(fill='x')
+        self.label(inst, 'Instruments  (setpoint ≠ measurement)', 13, bold=True).pack(fill='x', pady=(0, ui.px(4)))
+        self.inst_rows = self.rows(inst, 5, 11, 11.5, None)
+        self.inst_note = self.label(inst, '', 9.5, THEME['ink2'], wraplength=ui.px(340), justify='left')
+        self.inst_note.pack(fill='x', pady=(ui.px(3), 0))
         src = self.card(b, padx=12, pady=8)
         src.pack(fill='both', expand=True, pady=(ui.px(8), 0))
         self.label(src, 'Data sources and validity', 13, bold=True).pack(fill='x')
@@ -1588,6 +1725,9 @@ class Page3Bench(BasePage):
                                        dict(s['Pre-arm offsets'], label='Offsets CH1/2/3', kind='ESTIMATE'
                                             if s['Pre-arm offsets']['state'] != 'na' else '')])
         self.fill_rows(self.inst_rows, view['instruments'])
+        self.inst_note.configure(text=view['readback']['note'],
+                                 fg=THEME['warning'] if view['readback'].get('sign') == 'SIGN_MISMATCH'
+                                 or view['readback']['status'] == 'STOPPED' else THEME['ink2'])
         for (a, b, c), src in zip(self.src_rows, view['sources']):
             a.configure(text=src['label'])
             b.configure(text=src['age'])
@@ -1623,6 +1763,14 @@ class Page3Bench(BasePage):
             line.set_ydata([sign * tol * 1000] * 2 if tol else [float('nan')] * 2)
         autoscale(self.ax_k, k + [0.0], floor=5.0)
         self.ax_k.set_title('KCL residual [mA]' + suffix, color=ink, fontsize=fs, loc='left', fontweight='bold')
+        rb_all = set_line(self.lines['bk8500_minus_ch1_A'], histories.get('bk8500_minus_ch1_A', []), end, 1000.0, alpha)
+        rb_steady = set_line(self.lines['bk8500_minus_ch1_steady_A'], histories.get('bk8500_minus_ch1_steady_A', []),
+                             end, 1000.0, alpha)
+        autoscale(self.ax_rb, rb_all + rb_steady + [0.0], floor=5.0)
+        note = view['readback']['plot_note'] or ('' if rb_all else 'no paired readback in this window')
+        self.rb_text.set_text(note)
+        self.ax_rb.set_title('BK8500 − ESP32 CH1, e-load [mA]  (grey: setpoint changing)' + suffix, color=ink,
+                             fontsize=fs, loc='left', fontweight='bold')
         self.ax_c.set_xlim(-window, 0)
         self.canvas.draw_idle()
 

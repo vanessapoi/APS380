@@ -7,6 +7,7 @@ Outputs, per run, in a separate folder (default .local/battery-analysis/<run>/):
                           latest command and TORCS telemetry joined "as of" that time (ages kept)
     commands.csv          every e-load command (20 Hz) with the matched pre-gain TORCS current
     tracking_metrics.csv  requested vs applied vs measured cell current, by segment
+    readback_pairs.csv    BK8500 measured-current readbacks paired with ESP32 CH1 (runs with --eload-readback-hz)
     rest_points.csv       live OCV CHECK events and offline rest-end checks (record only)
     events.csv            bench events, ESP32 firmware events and safe-hold reasons
     summary.json          every metric with its basis, plus inputs, settings, assumptions, limitations
@@ -15,7 +16,8 @@ Outputs, per run, in a separate folder (default .local/battery-analysis/<run>/):
 A runs_overview.csv / runs_overview.json compares all analyzed runs (settings and initial SOC).
 
 Every metric carries a basis:
-    measured       ESP32 INA3221 samples (CH1 e-load, CH2 PSU, CH3 cell, bus voltage)
+    measured       ESP32 INA3221 samples (CH1 e-load, CH2 PSU, CH3 cell, bus voltage), and the BK8500's own
+                   current reading when the run enabled the optional readback
     commanded      values the bench sent or requested (setpoints, requests); not a measurement
     simulated      TORCS telemetry (vehicle model output)
     computed       arithmetic on the above (integrals, residuals, replays)
@@ -44,6 +46,7 @@ for extra in (HERE, HERE.parent / 'esp32', HERE.parent / 'bk8500', ROOT / 'aps38
 
 import battery_bench as bench                      # noqa: E402  Sample, kcl_error, load_ocv_reference
 import battery_feedback as feedback                # noqa: E402  MeasuredSocObserver, SOP parameters
+import eload_readback                              # noqa: E402  BK8500 readback pairing and metrics
 import ocv_check                                    # noqa: E402  RestTracker, ocv_check()
 import soc_continuity                               # noqa: E402  SOC_FINAL, run start times
 from analyze_session import error_metrics          # noqa: E402  bench/bk8500 tracking metrics
@@ -153,6 +156,7 @@ class RunData:
                         if line.strip()] if paths['control'].exists() else [])
         self.cycles = [e for e in self.events if e.get('event') == 'cycle' and e.get('t_ms') is not None]
         self.cmds = [e for e in self.events if e.get('event') == 'cmd']
+        self.readbacks = [e for e in self.events if e.get('event') == 'eload_readback' and finite(e.get('measured_A'))]
         finals = [e for e in self.events if e.get('event') == 'SOC_FINAL']
         self.soc_final = finals[-1] if finals else None
         self.soc_final_unavailable = next((e.get('reason') for e in self.events
@@ -234,7 +238,46 @@ def run_settings(run):
                                                    'psu_nominal_A', 'esp32_stale_s')},
                 propulsion_feedback=fb, propulsion_feedback_basis=fb_basis,
                 soc_init=(fb_cfg or {}).get('soc_init'), capacity_Ah=sop_params.get('capacity_Ah'),
-                sop_parameters_basis=sop_basis, started_wall_time=cfg.get('started_wall_time'))
+                sop_parameters_basis=sop_basis, started_wall_time=cfg.get('started_wall_time'),
+                data_source=data_source(cfg).get('device'),
+                temperature_sop_candidate=bool(cfg.get('temperature_sop_candidate')),
+                mock_temperature_C=cfg.get('mock_temperature_C'),
+                charge_sop=bool(cfg.get('charge_sop')))
+
+
+def data_source(cfg):
+    """Where the run's values come from, from config.json 'device' (the bench records it for every run)."""
+    device = (cfg or {}).get('device')
+    if device == 'mock':
+        return {'device': 'MOCK', 'physical_measurement': False,
+                'label': 'DEVICE: MOCK - simulated bench (MockBench). Currents, voltages, BK8500 readbacks and '
+                         'temperatures are simulation outputs, NOT physical measurements.'}
+    if device == 'hardware':
+        return {'device': 'HARDWARE', 'physical_measurement': True,
+                'label': 'DEVICE: HARDWARE - ESP32 / BK8500 readings from the physical bench.'}
+    return {'device': 'UNKNOWN', 'physical_measurement': None,
+            'label': 'DEVICE: UNKNOWN - config.json has no device; check the run before treating values as measured.'}
+
+
+def relabel_simulated(obj):
+    """MOCK runs: every 'basis' that says measured becomes simulated (summary.json and report)."""
+    if isinstance(obj, dict):
+        return {k: (v.replace('measured', 'simulated (mock)') if k == 'basis' and isinstance(v, str)
+                    else relabel_simulated(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [relabel_simulated(v) for v in obj]
+    return obj
+
+
+def run_labels(cfg):
+    """Report/figure labels for runs that are not baseline measurements."""
+    labels = []
+    if cfg.get('temperature_sop_candidate'):
+        labels.append('TEMPERATURE SOP: LITERATURE-BASED CANDIDATE - NOT VALIDATED ON EVE INR18650/35V '
+                      f"(injected mock temperature {cfg.get('mock_temperature_C')} C at start; MOCK TEMP may change it)")
+    if cfg.get('charge_sop'):
+        labels.append('CHARGE-SIDE SOP: unvalidated mock regeneration limit (--charge-sop)')
+    return labels
 
 
 # ------------------------------------------------------------------------------------------ timeline
@@ -473,10 +516,67 @@ def current_tracking(run, timeline, settings):
     return result, table
 
 
+def readback_rows(run):
+    """BK8500 readbacks paired with the nearest ESP32 CH1 sample (eload_readback.pair_readbacks rules)."""
+    if not run.readbacks:
+        return []
+    samples = [(c['host_s'], fnum(c.get('i_eload'))) for c in run.cycles]
+    changes = sorted([(c['host_s'], c.get('setpoint_A')) for c in run.cmds]
+                     + [(c['host_s'], c.get('setpoint_A')) for c in run.cycles], key=lambda x: x[0])
+    t0 = run.cycles[0]['host_s'] if run.cycles else 0.0
+    rows = eload_readback.pair_readbacks(run.readbacks, samples, changes)
+    for row in rows:
+        row['t_rel_s'] = row['host_s'] - t0
+    return rows
+
+
+def instrument_readback(run, rows):
+    """BK8500 measured current vs ESP32 CH1: offsets and errors, with the pairing and timing basis."""
+    cfg = run.config.get('eload_readback') if isinstance(run.config.get('eload_readback'), dict) else None
+    events = [e for e in run.events if e.get('event', '').startswith('ELOAD_READBACK')]
+    stats_event = next((e for e in reversed(events) if e['event'] == 'ELOAD_READBACK_STATS'), None)
+    disabled = next((e for e in events if e['event'] == 'ELOAD_READBACK_DISABLED'), None)
+    if not run.readbacks:
+        reason = ('readback enabled but no reading recorded' if cfg and cfg.get('enabled') else
+                  'readback not enabled in this run (--eload-readback-hz 0)' if cfg is not None else
+                  'BK8500 readback is not recorded by the bench in this run')
+        return {'basis': 'not_available', 'recorded': False, 'reason': reason,
+                'disabled': disabled and disabled.get('reason')}
+    paired = [r for r in rows if r['paired']]
+    steady = [r for r in paired if r['steady']]
+    by_state = {}
+    for state in sorted({r['state'] for r in paired if r['state']}):
+        by_state[state] = eload_readback.comparison_metrics([r['diff_A'] for r in paired if r['state'] == state])
+    query = [r['query_s'] for r in run.readbacks if finite(r.get('query_s'))]
+    mock = run.config.get('device') == 'mock'
+    return {
+        'basis': ('mock (MockBench e-load current) vs mock CH1' if mock else
+                  'measured (BK8500 readback) vs measured (ESP32 CH1)'),
+        'recorded': True, 'definition': 'difference = BK8500 measured - ESP32 CH1 (A); both positive into the e-load',
+        'claim': ('Agreement between two instruments. Neither is a calibrated reference, so the offset is not the '
+                  'absolute error of either device. Steady pairs are the basis for offsets; all pairs also contain '
+                  'timing differences during setpoint changes.'),
+        'readbacks': len(run.readbacks), 'paired': len(paired), 'steady_pairs': len(steady),
+        'all_pairs': eload_readback.comparison_metrics([r['diff_A'] for r in paired]),
+        'steady': eload_readback.comparison_metrics([r['diff_A'] for r in steady]),
+        'by_bench_state': by_state,
+        'sign_check': eload_readback.sign_check(rows),
+        'pairing': {'rule': f'nearest bench cycle (ESP32 sample) within {eload_readback.PAIR_MAX_DT_S} s',
+                    'steady_rule': f'setpoint within {eload_readback.STEADY_TOL_A} A for {eload_readback.STEADY_S} s '
+                                   'before the readback and up to the paired sample',
+                    'dt_s': stats([r['dt_s'] for r in paired]),
+                    'timestamp': 'readback = query midpoint on the bench clock (+/- query_s / 2); sample = bench '
+                                 'processing time of the ESP32 sample'},
+        'query_s': stats(query), 'config': cfg, 'stats_event': stats_event,
+        'errors': sum(1 for e in events if e['event'] == 'ELOAD_READBACK_ERROR'),
+        'disabled': disabled and disabled.get('reason'),
+    }
+
+
 def battery_sensing(run, timeline, settings):
-    """ESP32 channels vs commanded setpoints. No instrument readback was recorded by the bench."""
+    """ESP32 channels vs commanded setpoints; BK8500 readback vs CH1 is reported in instrument_readback."""
     readback_keys = ('eload_meas_A', 'eload_readback_A', 'psu_readback_A')
-    has_readback = any(k in e for e in run.events for k in readback_keys)
+    has_readback = bool(run.readbacks) or any(k in e for e in run.events for k in readback_keys)
     lim = settings['limits']
     steady, last_change, last_sp = [], None, None
     for k, r in enumerate(timeline):
@@ -504,8 +604,9 @@ def battery_sensing(run, timeline, settings):
     return {
         'basis': 'measured (ESP32) vs commanded; instrument readback ' + ('present' if has_readback else 'not recorded'),
         'instrument_readback_recorded': has_readback,
-        'claim': ('Consistency between ESP32 CH1 and the commanded e-load setpoint only. Without BK8500/PSU '
-                  'readback this is not a measurement-accuracy result for either device.'),
+        'claim': ('Consistency between ESP32 CH1 and the commanded e-load setpoint only; not a measurement-'
+                  'accuracy result for either device. BK8500 readback vs CH1, when recorded, is in '
+                  'instrument_readback.'),
         'eload_ch1_vs_setpoint_steady': {
             'basis': 'measured vs commanded', 'samples': len(steady),
             'difference_A': stats(ch1 - sp) if len(steady) else {'n': 0}, 'linear_fit_setpoint_gt_0p2A': fit,
@@ -819,14 +920,14 @@ def event_rows(run):
     t0 = run.cycles[0]['host_s'] if run.cycles else 0.0
     rows = [dict(t_rel_s=e['host_s'] - t0, host_s=e['host_s'], source='bench', event=e['event'],
                  detail=json.dumps({k: v for k, v in e.items() if k not in ('host_s', 'event', 'traceback')}))
-            for e in run.events if e.get('event') not in ('cycle', 'cmd')]
+            for e in run.events if e.get('event') not in ('cycle', 'cmd', 'eload_readback')]   # readbacks: readback_pairs.csv
     rows += [dict(t_rel_s=e['host_s'] - t0, host_s=e['host_s'], source='esp32_firmware',
                   event=f"{e['level']}:{e['code']}:{e['action']}", detail=json.dumps({'value': e['value'], 't_ms': e['t_ms']}))
              for e in run.esp32_events]
     return sorted(rows, key=lambda r: r['host_s'])
 
 
-def plot_run(out, run, timeline, cmd_rows, points, settings):
+def plot_run(out, run, timeline, cmd_rows, points, settings, rb_rows=()):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -838,13 +939,22 @@ def plot_run(out, run, timeline, cmd_rows, points, settings):
     lim = settings['limits']
     files = []
     LEGEND = dict(loc='lower left', bbox_to_anchor=(0, 1.0), ncol=4, fontsize=8, borderaxespad=0.2)
+    mock = settings.get('data_source') == 'MOCK'
+    meas = 'simulated' if mock else 'measured'          # never call MockBench values "measured"
+    source = {'MOCK': 'DEVICE: MOCK (simulated, not a measurement)', 'HARDWARE': 'DEVICE: HARDWARE'}.get(
+        settings.get('data_source'), 'DEVICE: UNKNOWN')
+    if settings.get('temperature_sop_candidate'):
+        source += ' | TEMPERATURE SOP CANDIDATE (literature, not EVE-validated)'
+    if settings.get('charge_sop'):
+        source += ' | CHARGE SOP (mock)'
 
     def finish(fig, axes, name, title):
         for ax in axes:
             if running:
                 ax.axvspan(min(running), max(running), color='#f3f3f3', zorder=0, lw=0)
         axes[-1].set_xlabel('time since first bench sample (s); shaded = bench RUNNING')
-        fig.suptitle(f'{run.name}: {title}', fontsize=10, x=0.01, ha='left')
+        fig.suptitle(f'{run.name}: {title}\n{source}', fontsize=10, x=0.01, ha='left',
+                     color='#b3261e' if mock else '#222222')
         fig.savefig(out / name, dpi=130)
         plt.close(fig)
         files.append(name)
@@ -873,10 +983,10 @@ def plot_run(out, run, timeline, cmd_rows, points, settings):
         fig, axes = plt.subplots(2, 1, figsize=(10, 6.8), sharex=True, layout='constrained')
         axes[0].plot(t, col('request_A'), color=COLORS['blue'], lw=1, label='requested (commanded)')
         axes[0].plot(t, col('applied_cell_A'), color=COLORS['orange'], lw=0.8, label='applied (setpoint-implied)')
-        axes[0].plot(t, col('i_cell_A'), color=COLORS['aqua'], lw=0.8, label='measured (ESP32 CH3)')
+        axes[0].plot(t, col('i_cell_A'), color=COLORS['aqua'], lw=0.8, label=f'{meas} (ESP32 CH3)')
         axes[0].set_ylabel('cell A (+ = charge)')
         axes[0].legend(**LEGEND)
-        axes[1].plot(t, col('i_cell_A') - col('request_A'), color=COLORS['violet'], lw=0.8, label='measured - requested')
+        axes[1].plot(t, col('i_cell_A') - col('request_A'), color=COLORS['violet'], lw=0.8, label=f'{meas} - requested')
         axes[1].set_ylabel('error A')
         axes[1].legend(**LEGEND)
         finish(fig, axes, 'current_tracking.png', 'current tracking')
@@ -884,14 +994,40 @@ def plot_run(out, run, timeline, cmd_rows, points, settings):
     # 3 Sensing and current balance.
     fig, axes = plt.subplots(2, 1, figsize=(10, 6.8), sharex=True, layout='constrained')
     axes[0].plot(t, col('eload_setpoint_A'), color=COLORS['blue'], lw=1, label='e-load setpoint (commanded)')
-    axes[0].plot(t, col('i_eload_A'), color=COLORS['orange'], lw=0.8, label='ESP32 CH1 e-load (measured)')
-    axes[0].plot(t, col('i_psu_A'), color=COLORS['aqua'], lw=0.8, label='ESP32 CH2 PSU (measured)')
+    axes[0].plot(t, col('i_eload_A'), color=COLORS['orange'], lw=0.8, label=f'ESP32 CH1 e-load ({meas})')
+    axes[0].plot(t, col('i_psu_A'), color=COLORS['aqua'], lw=0.8, label=f'ESP32 CH2 PSU ({meas})')
+    if rb_rows:
+        axes[0].plot([r['t_rel_s'] for r in rb_rows], [r['bk8500_A'] for r in rb_rows], ls='none', marker='o',
+                     ms=2.5, color=COLORS['magenta'], label=f'BK8500 readback ({meas})')
     axes[0].set_ylabel('A')
     axes[0].legend(**LEGEND)
     axes[1].plot(t, col('kcl_residual_A') * 1000, color=COLORS['violet'], lw=0.8, label='PSU - e-load - cell')
     axes[1].set_ylabel('residual mA')
     axes[1].legend(**LEGEND)
-    finish(fig, axes, 'sensing_current_balance.png', 'sensing vs commanded setpoint (no instrument readback) and KCL residual')
+    finish(fig, axes, 'sensing_current_balance.png', 'sensing vs commanded setpoint and KCL residual' +
+           (' (BK8500 readback dots)' if rb_rows else ' (no instrument readback)'))
+
+    # 3b BK8500 readback vs ESP32 CH1.
+    paired = [r for r in rb_rows if r['paired']]
+    if paired:
+        fig, axes = plt.subplots(2, 1, figsize=(10, 6.8), sharex=True, layout='constrained')
+        axes[0].plot([r['t_rel_s'] for r in paired], [r['bk8500_A'] for r in paired], ls='none', marker='o', ms=2.5,
+                     color=COLORS['magenta'], label='BK8500 readback')
+        axes[0].plot([r['t_rel_s'] for r in paired], [r['esp32_ch1_A'] for r in paired], ls='none', marker='.',
+                     ms=3, color=COLORS['orange'], label='ESP32 CH1 (paired sample)')
+        axes[0].set_ylabel(f'e-load A ({meas})')
+        axes[0].legend(**LEGEND)
+        for steady, color, label in ((True, COLORS['blue'], 'steady setpoint'),
+                                     (False, COLORS['gray'], 'setpoint changing (includes timing)')):
+            sel = [r for r in paired if r['steady'] is steady]
+            axes[1].plot([r['t_rel_s'] for r in sel], [1000 * r['diff_A'] for r in sel], ls='none', marker='o',
+                         ms=2.5, color=color, label=label)
+        axes[1].axhline(0, color=COLORS['ink'], lw=0.6)
+        axes[1].set_ylabel('BK8500 - CH1 (mA)')
+        axes[1].legend(**LEGEND)
+        finish(fig, axes, 'readback_vs_ch1.png',
+               'MockBench e-load current vs mock CH1 (simulation)' if mock else
+               'BK8500 measured current vs ESP32 CH1 (two measurements, neither a calibrated reference)')
 
     # 4 SOC / SOP.
     soc_live = col('tel_measured_soc')
@@ -953,13 +1089,11 @@ ASSUMPTIONS = [
 ]
 
 LIMITATIONS = [
-    'No BK8500 or PSU readback was recorded: ESP32-vs-setpoint differences are consistency checks, not '
-    'device accuracy.',
+    'No PSU readback is recorded; ESP32-vs-setpoint differences are consistency checks, not device accuracy.',
     'Zero-current offsets assume the PSU and cell carried no current in the selected DISARMED samples.',
     'OCV-SOC uses the candidate literature curve and short rests; OCV vs CC differences are disagreements '
     'between estimates, not validated SOC errors.',
     'SOP and the propulsion fraction are model estimates with unvalidated R0/OCV parameters.',
-    'Temperature was not measured (RTD disabled).',
     'TORCS values are simulator outputs, not vehicle measurements.',
 ]
 
@@ -994,7 +1128,10 @@ def analyze_run(folder, out_root, plots=True):
                'conventions': {'cell_current': 'charging positive; I_cell = I_PSU - I_eload',
                                'kcl_residual': 'I_PSU - I_eload - I_cell (A)',
                                'soc_difference': 'percentage points (%p)'},
-               'assumptions': ASSUMPTIONS, 'limitations': LIMITATIONS + run.limitations}
+               'assumptions': ASSUMPTIONS, 'limitations': LIMITATIONS + run.limitations,
+               'data_source': data_source(run.config), 'run_labels': run_labels(run.config or {})}
+    if summary['data_source']['device'] != 'HARDWARE':
+        summary['limitations'] = [summary['data_source']['label']] + summary['limitations']
     if not run.cycles:
         summary['status'] = 'NO_CYCLES'
         summary['limitations'] = summary['limitations'] + ['control.jsonl has no ESP32 cycles: nothing to analyze.']
@@ -1004,6 +1141,15 @@ def analyze_run(folder, out_root, plots=True):
     flat = dict(settings, **SETTINGS)       # run settings plus analysis settings, one lookup table
     timeline = build_timeline(run, flat)
     power, cmd_rows = power_profile(run, timeline, flat)
+    rb_rows = readback_rows(run)
+    readback = instrument_readback(run, rb_rows)
+    run_limits = ([] if readback['recorded'] else
+                  ['No BK8500 readback in this run: e-load accuracy cannot be compared with an instrument reading.'])
+    if not any(finite(r['temp_C']) for r in timeline):
+        run_limits.append('Temperature was not measured (no valid temp_C; RTD disabled).')
+    elif (run.config or {}).get('device') == 'mock':
+        run_limits.append('temp_C values are injected mock temperatures (simulation), not measurements.')
+    summary['limitations'] = summary['limitations'] + run_limits
     tracking, tracking_table = current_tracking(run, timeline, flat)
     soc, points = soc_sop(run, timeline, flat)
     running = [r for r in timeline if r['bench_state'] == 'RUNNING']
@@ -1015,6 +1161,7 @@ def analyze_run(folder, out_root, plots=True):
               'end_reason': next((e for e in reversed(run.events) if e.get('event') == 'SAFE_HOLD'), None),
               **run_wall_times(run, timeline), 'cell_connected': run.cell_connected},
         power_profile=power, current_tracking=tracking, battery_sensing=battery_sensing(run, timeline, flat),
+        instrument_readback=readback,
         current_balance=current_balance(run, timeline, flat), soc_sop=soc, vehicle=vehicle(run, flat),
         data_quality=data_quality(run, timeline, flat))
     if summary['time']['end_reason'] is None:
@@ -1023,11 +1170,16 @@ def analyze_run(folder, out_root, plots=True):
     write_csv(out / 'timeline.csv', timeline)
     write_csv(out / 'commands.csv', cmd_rows)
     write_csv(out / 'tracking_metrics.csv', tracking_table)
+    if rb_rows:
+        write_csv(out / 'readback_pairs.csv', rb_rows, ['t_rel_s', 'host_s', 'state', 'setpoint_A', 'bk8500_A',
+                                                        'esp32_ch1_A', 'diff_A', 'dt_s', 'steady', 'paired', 'query_s'])
     write_csv(out / 'rest_points.csv', points, ['source', 'host_s', 'rest_s', 'v_cell_V', 'i_cell_A', 'ocv_soc',
                                                 'cc_soc', 'soc_difference_pp', 'qualification', 'reasons'])
     write_csv(out / 'events.csv', event_rows(run), ['t_rel_s', 'host_s', 'source', 'event', 'detail'])
-    summary['figures'] = plot_run(out, run, timeline, cmd_rows, points, flat) if plots else []
+    summary['figures'] = plot_run(out, run, timeline, cmd_rows, points, flat, rb_rows) if plots else []
     summary['outputs'] = sorted(p.name for p in out.iterdir())
+    if summary['data_source']['device'] == 'MOCK':
+        summary = relabel_simulated(summary)
     (out / 'summary.json').write_text(json.dumps(rounded(summary), indent=2), encoding='utf-8')
     write_report(out, summary)
     return summary
@@ -1045,9 +1197,21 @@ def _fmt(value, spec='.3f'):
     return '-' if not finite(value) else format(value, spec)
 
 
+def readback_text(rb):
+    if not rb or not rb.get('recorded'):
+        return 'not recorded' + (f" ({rb['reason']})" if rb and rb.get('reason') else '')
+    m = rb.get('steady') or {}
+    return (f"offset {_fmt(m.get('mean_offset_A'), '.4f')} A, MAE {_fmt(m.get('MAE_A'), '.4f')} A, "
+            f"RMSE {_fmt(m.get('RMSE_A'), '.4f')} A (n {m.get('n', 0)} of {rb.get('paired')} pairs; "
+            f"sign {(rb.get('sign_check') or {}).get('status')})")
+
+
 def write_report(out, s):
-    lines = [f"# Bench run analysis: {s['run']}", '',
-             f"Status: {s.get('status')}. Generated {s['generated']} by `{s['tool']}` (offline; no ports opened).", '']
+    src = s.get('data_source') or data_source(None)
+    lines = [f"# Bench run analysis: {s['run']}", '', f"**{src['label']}**", '']
+    lines += [f'**{label}**' for label in s.get('run_labels') or []] + ([''] if s.get('run_labels') else [])
+    lines += [f"Status: {s.get('status')}. Generated {s['generated']} by `{s['tool']}` (offline; no ports opened).", '']
+    mock = src['device'] == 'MOCK'
     if s.get('status') == 'OK':
         st = s['settings']
         trk = _get(s, 'current_tracking', 'metrics', 'measured_minus_requested', 'all') or {}
@@ -1056,12 +1220,16 @@ def write_report(out, s):
         kcl = _get(s, 'current_balance', 'residual_A_all') or {}
         soc = s['soc_sop']
         rows = [
-            ('Bench settings', f"{st['demand']} demand, gain {st['demand_gain']}, feedback {st['propulsion_feedback']} "
-                               f"({st['propulsion_feedback_basis']})", 'recorded/inferred'),
+            ('Bench settings', f"device {st.get('device')}, {st['demand']} demand, gain {st['demand_gain']}, "
+                               f"feedback {st['propulsion_feedback']} ({st['propulsion_feedback_basis']})"
+                               + (', temperature SOP candidate' if st.get('temperature_sop_candidate') else '')
+                               + (', charge-side SOP' if st.get('charge_sop') else ''), 'recorded/inferred'),
             ('Running time', f"{_fmt(s['time']['running_s'], '.0f')} s", 'measured'),
             ('Tracking measured - requested', f"MAE {_fmt(trk.get('MAE_A'))} A, RMSE {_fmt(trk.get('RMSE_A'))} A, "
                                               f"p95 {_fmt(trk.get('p95_abs_A'))} A, max {_fmt(trk.get('max_abs_A'))} A, "
                                               f"bias {_fmt(trk.get('bias_A'))} A", 'measured vs commanded'),
+            ('BK8500 - ESP32 CH1 (steady)', readback_text(s.get('instrument_readback')),
+             (s.get('instrument_readback') or {}).get('basis') or 'measured vs measured'),
             ('Tracking delay', f"{_fmt(dl.get('best_lag_s'), '.2f')} s"
                                + (' (at search edge: not a delay estimate)' if dl.get('at_search_edge') else ''),
              'estimate'),
@@ -1086,7 +1254,9 @@ def write_report(out, s):
             ('Propulsion cut by limiter state', f"{_fmt(_get(s, 'vehicle', 'power_limit', 'state_limited_fraction_of_samples'), '.3f')}"
                                                 ' of samples (FAULT_STALE latch / WAITING)', 'commanded'),
         ]
-        lines += ['| Item | Value | Basis |', '|---|---|---|'] + [f'| {a} | {b} | {c} |' for a, b, c in rows] + ['']
+        if mock:
+            rows = [(a, b_, c.replace('measured', 'simulated (mock)')) for a, b_, c in rows]
+        lines += ['| Item | Value | Basis |', '|---|---|---|'] + [f'| {a} | {b_} | {c} |' for a, b_, c in rows] + ['']
         lines += ['Figures: ' + ', '.join(s.get('figures') or ['none']), '']
     lines += ['## Assumptions', ''] + [f'- {a}' for a in s['assumptions']] + ['']
     lines += ['## Limitations', ''] + [f'- {a}' for a in s['limitations']] + ['']
@@ -1152,8 +1322,8 @@ def overview(summaries, out_root):
     unaccounted = []         # runs without CC that connected the cell since `previous`
     for s in summaries:
         st = s['settings']
-        key = json.dumps([st['device'], st['demand'], st['demand_gain'], st['limits'], st['propulsion_feedback']],
-                         sort_keys=True)
+        key = json.dumps([st['device'], st['demand'], st['demand_gain'], st['limits'], st['propulsion_feedback'],
+                          bool(st.get('temperature_sop_candidate')), bool(st.get('charge_sop'))], sort_keys=True)
         group = groups.setdefault(key, f'G{len(groups) + 1}')
         soc = s.get('soc_sop') or {}
         soc_init = st.get('soc_init') or {}
@@ -1178,6 +1348,8 @@ def overview(summaries, out_root):
                       if previous and finite(initial) and finite(previous['initial']) else None)
         trk = _get(s, 'current_tracking', 'metrics', 'measured_minus_requested', 'all') or {}
         rows.append(dict(run=s['run'], status=s.get('status'), config_group=group, device=st['device'],
+                         temperature_sop_candidate=bool(st.get('temperature_sop_candidate')),
+                         charge_sop=bool(st.get('charge_sop')),
                          demand=st['demand'], demand_gain=st['demand_gain'],
                          charge_max_A=st['limits'].get('charge_max_A'), discharge_max_A=st['limits'].get('discharge_max_A'),
                          eload_max_A=st['limits'].get('eload_max_A'), propulsion_feedback=st['propulsion_feedback'],

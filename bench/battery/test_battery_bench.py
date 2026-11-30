@@ -420,6 +420,17 @@ class CliTests(unittest.TestCase):
             with self.subTest(argv=bad):
                 self.bad(bad)
 
+    def test_esp32_session_has_no_time_limit(self):
+        """C-1: the bench's ESP32 reader runs until the bench stops it, not for a fixed 3600 s."""
+        sys_path = str(Path(b.__file__).resolve().parents[1] / 'esp32')
+        self.assertIn(sys_path, __import__('sys').path)
+        with tempfile.TemporaryDirectory() as tmp:
+            session = b.esp32_session('COM11', Path(tmp) / 'esp32', link_factory=lambda port: None,
+                                      log=lambda msg: None)
+        self.assertTrue(session.until_stopped)
+        self.assertIsNone(session.meta['duration_s'])
+        self.assertEqual(session.args.send, ['HDR'])
+
     def test_stage_limits_capped(self):
         self.bad(['--discharge-max-A', '5.5'])
         self.bad(['--charge-max-A', '1.1'])

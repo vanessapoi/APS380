@@ -11,7 +11,12 @@ TORCS availability = existing cell_sop.vehicle_mapping applied to SOP / demand_g
 The resulting fraction goes to the existing native power limiter through
 vehicle_power_limit.PowerFeedback. Propulsion is 0 unless the bench controller is
 RUNNING with a fresh measurement. This is a demonstration estimate, not protection.
+
+Optional (Mock/simulation only): temperature_sop.TemperatureCandidate replaces the fixed R0 by
+R_fixed + R_cell,25 * k(T) from a literature-based candidate (NOT VALIDATED ON EVE INR18650/35V), with the
+temperature of the latest sample. Without a model the SOP is exactly the existing one.
 """
+import dataclasses
 import json
 import math
 import sys
@@ -23,12 +28,45 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / 'aps380_torcs_starter'))
 from cell_soc import CellMeasurement, CoulombCounter, load_reference  # noqa: E402
 from cell_sop import RintEstimator, RintParameters, vehicle_mapping  # noqa: E402
+from charge_sop import regen_vehicle_mapping  # noqa: E402
 
 DEFAULT_SOP_CONFIG = HERE / 'rint_sop_bench.json'
+DEFAULT_CHARGE_SOP_CONFIG = HERE / 'charge_sop_bench.json'
 
 
 def load_sop_parameters(path=DEFAULT_SOP_CONFIG):
     return RintParameters(**json.loads(Path(path).read_text(encoding='utf-8'))['parameters'])
+
+
+def constrain_to_bench(params, limits):
+    """SOP parameters no looser than the run's bench limits: (effective parameters, record).
+
+    The discharge SOP must not assume more current or a lower voltage floor than this run's stage
+    limits allow (--discharge-max-A, --v-min); otherwise TORCS would use power the bench never draws
+    from the cell. The tighter value is used; the configured file is unchanged and the record says
+    which values were tightened."""
+    effective = dataclasses.replace(params, maximum_discharge_A=min(params.maximum_discharge_A, limits.discharge_max_A),
+                                    minimum_voltage_V=max(params.minimum_voltage_V, limits.v_min))
+    return effective, _constraint_record(params, effective, {'maximum_discharge_A': ('discharge_max_A', limits.discharge_max_A),
+                                                             'minimum_voltage_V': ('v_min', limits.v_min)})
+
+
+def constrain_charge_to_bench(params, limits):
+    """Charge-side SOP no looser than the run's --charge-max-A and --v-max: (effective, record)."""
+    effective = dataclasses.replace(params, maximum_charge_A=min(params.maximum_charge_A, limits.charge_max_A),
+                                    maximum_voltage_V=min(params.maximum_voltage_V, limits.v_max))
+    return effective, _constraint_record(params, effective, {'maximum_charge_A': ('charge_max_A', limits.charge_max_A),
+                                                             'maximum_voltage_V': ('v_max', limits.v_max)})
+
+
+def _constraint_record(configured, effective, bench):
+    fields = {}
+    for name, (limit_name, limit_value) in bench.items():
+        before, after = getattr(configured, name), getattr(effective, name)
+        fields[name] = dict(configured=before, bench_limit=limit_value, bench_limit_name=limit_name, effective=after,
+                            tightened=after != before)
+    return dict(rule="SOP limits are the tighter of the SOP configuration and this run's bench stage limits",
+                fields=fields, tightened=[n for n, f in fields.items() if f['tightened']])
 
 
 class MeasuredSocObserver:
@@ -113,11 +151,24 @@ class MeasuredSocObserver:
                         reanchors=dict(self.reanchors), clamped_samples=self.clamped_samples)
 
 
+def binding_constraint(result, maximum_discharge_A):
+    """Which constraint sets the allowed discharge current: CURRENT_LIMIT, VOLTAGE_FLOOR, SOC_BUDGET or INVALID."""
+    if result.get('sop_model_valid') is False:
+        return 'INVALID'
+    allowed = result['sop_max_discharge_A']
+    for name, value in (('VOLTAGE_FLOOR', result['sop_voltage_constraint_A']),
+                        ('SOC_BUDGET', result['sop_soc_budget_constraint_A']), ('CURRENT_LIMIT', maximum_discharge_A)):
+        if abs(allowed - value) <= 1e-12:
+            return name
+    return 'UNKNOWN'
+
+
 class MeasuredRintPolicy:
     """PowerFeedback policy: measured SOC -> Rint SOP -> TORCS availability."""
     label = 'ESP32 MEASURED CELL CURRENT SOC + RINT SOP (UNVALIDATED R0/OCV); NOT PHYSICAL PROTECTION'
 
-    def __init__(self, parameters, observer, demand_gain, controller_state, sop_temperature_C=25.0):
+    def __init__(self, parameters, observer, demand_gain, controller_state, sop_temperature_C=25.0,
+                 temperature_model=None, temperature_source=None, clock=time.perf_counter, charge_parameters=None):
         if not (math.isfinite(demand_gain) and demand_gain > 0):
             raise ValueError('demand_gain must be positive')
         self.estimator = RintEstimator(parameters, load_reference())
@@ -126,6 +177,18 @@ class MeasuredRintPolicy:
         self.sop_temperature_C = sop_temperature_C
         self.cell = self.profile = None
         self.was_running = False
+        # Literature-based candidate (Mock/simulation only); None = the existing temperature-independent SOP.
+        if temperature_model is not None:
+            if temperature_source is None:
+                raise ValueError('the temperature SOP candidate needs a temperature source')
+            temperature_model.resistance(25.0, parameters.r0_ohm)      # rejects a cell share >= the total R0
+        self.temperature_model, self.temperature_source, self.clock = temperature_model, temperature_source, clock
+        self._candidate_cache = (None, None)
+        # Optional charge-side SOP (--charge-sop, mock only): regeneration availability for TORCS.
+        self.charge = None
+        if charge_parameters is not None:
+            from charge_sop import ChargeEstimator
+            self.charge = ChargeEstimator(charge_parameters, parameters, self.estimator.reference)
 
     def configure(self, cell, profile):
         self.cell, self.profile = cell, profile
@@ -137,14 +200,52 @@ class MeasuredRintPolicy:
                     minimum_voltage_V=p.minimum_voltage_V, maximum_discharge_A=p.maximum_discharge_A,
                     capacity_Ah=p.capacity_Ah, soc_reserve_fraction=p.soc_reserve_fraction,
                     soc_source='ESP32 measured cell current (Coulomb counting)',
-                    physical_safety_authorization=False)
+                    physical_safety_authorization=False,
+                    **({'temperature_sop_candidate': self.temperature_model.describe()}
+                       if self.temperature_model is not None else {}),
+                    **({'charge_sop': dict(dataclasses.asdict(self.charge.c), r0_ohm=p.r0_ohm,
+                                           r0_margin_ohm=p.r0_margin_ohm, ocv_margin_V=p.ocv_margin_V,
+                                           soc_margin_fraction=p.soc_margin_fraction,
+                                           note='unvalidated; temperature candidate (if any) not applied to charging')}
+                       if self.charge is not None else {}))
+
+    def _candidate_estimate(self, soc):
+        """Rint SOP with the candidate R(T); invalid (0 W) when the temperature is unusable or out of range."""
+        from temperature_sop import TELEMETRY_LABEL, temperature_input
+        model, p = self.temperature_model, self.estimator.p
+        status, temp = temperature_input(self.temperature_source(), self.clock(), model.temperature_stale_s)
+        split = model.resistance(temp, p.r0_ohm) if status == 'VALID' else None
+        if status == 'VALID' and split is None:
+            status = 'TEMPERATURE_OUTSIDE_LITERATURE_RANGE'
+        if split is not None:
+            key = round(split['r_effective_ohm'], 12)
+            if self._candidate_cache[0] != key:
+                params = dataclasses.replace(p, r0_ohm=split['r_effective_ohm'])
+                self._candidate_cache = (key, RintEstimator(params, self.estimator.reference))
+            result = self._candidate_cache[1].estimate(soc, self.sop_temperature_C)
+        else:
+            result = self.estimator.estimate(soc, self.sop_temperature_C)
+            result.update(sop_max_discharge_A=0.0, sop_current_at_max_power_A=0.0, sop_max_discharge_W=0.0,
+                          sop_terminal_at_max_power_V=None, sop_model_valid=False,
+                          sop_reason=f'{status}: temperature SOP candidate not evaluated (no substitute temperature)')
+        lo, hi = model.range_C
+        result.update(
+            sop_temperature_model='literature_candidate', sop_temperature_label=TELEMETRY_LABEL,
+            sop_temperature_input_C=temp, sop_temperature_status=status,
+            sop_temperature_source='mock injected (simulation only)',
+            sop_temperature_k=split and split['k'], sop_r_cell_ohm=split and split['r_cell_ohm'],
+            sop_r_fixed_ohm=p.r0_ohm - model.cell_resistance_25C_ohm, sop_r_effective_ohm=split and split['r_effective_ohm'],
+            sop_temperature_range_C=f'{lo:g}-{hi:g}',
+            sop_binding=binding_constraint(result, p.maximum_discharge_A) if split is not None else status)
+        return result
 
     def evaluate_row(self, row):
         if self.cell is None:
             raise ValueError('Policy requires the receiver scaling/profile (configure)')
         snap = self.observer.snapshot()
         state = self.controller_state()
-        result = self.estimator.estimate(snap['soc'], self.sop_temperature_C)
+        result = (self.estimator.estimate(snap['soc'], self.sop_temperature_C) if self.temperature_model is None
+                  else self._candidate_estimate(snap['soc']))
         # Same gain as the forward demand scaling: cell W / gain -> standard-scale cell W.
         result.update(vehicle_mapping(result['sop_max_discharge_W'] / self.gain, self.cell, self.profile, row))
         fraction = math.floor(result['sop_vehicle_fraction'] * 1e9) / 1e9
@@ -153,12 +254,19 @@ class MeasuredRintPolicy:
                       measured_soc_gaps=snap['gaps'], bench_state=state, demand_gain=self.gain)
         if state == 'RUNNING':
             self.was_running = True
+        if self.charge is not None:
+            # Charge-side SOP at the same SOC; the temperature candidate (if any) is not applied to charging.
+            charge = self.charge.estimate(snap['soc'], self.sop_temperature_C)
+            charge.update(regen_vehicle_mapping(charge['charge_sop_max_charge_A'] / self.gain, self.cell, self.profile))
+            result.update(charge)
         if state != 'RUNNING' or not snap['fresh']:
             reason = (f'BENCH_{state}' if state != 'RUNNING' else 'ESP32_MEASUREMENT_STALE')
             fraction = 0.0
             result.update(sop_vehicle_fraction=0.0, sop_model_valid=False,
                           sop_waiting_for_measurement=not self.was_running,
                           sop_reason=reason + '; propulsion unavailable')
+            if self.charge is not None:
+                result.update(charge_vehicle_fraction=0.0, charge_sop_binding=reason)
         else:
             result['sop_vehicle_fraction'] = fraction
         return snap['soc'], fraction, result

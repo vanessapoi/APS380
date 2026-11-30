@@ -18,8 +18,13 @@ against the offline report:
 Percentiles and medians come from fixed-width histograms (0.5 mA bins for currents), so they can
 differ from the exact offline values by up to one bin.
 
-A command-vs-measurement difference is a tracking error, not an instrument accuracy: no BK8500 or
-PSU readback is recorded.
+  - BK8500 readback vs ESP32 CH1 (only when the run enabled --eload-readback-hz): each readback is
+    paired with the nearest ESP32 sample with eload_readback.pair_readbacks, the same rule as the
+    offline analysis; mean offset, MAE, RMSE, max and P95 of BK8500 - CH1, for all pairs and for
+    steady pairs (setpoint unchanged for 0.5 s)
+
+A command-vs-measurement difference is a tracking error, not an instrument accuracy. BK8500 vs CH1
+compares two measurements; neither is a calibrated reference, and no PSU readback is recorded.
 """
 import bisect
 import collections
@@ -27,6 +32,7 @@ import math
 from array import array
 
 from analyze_bench_run import SETTINGS
+import eload_readback
 
 CONNECTED_STATES = ('STARTING', 'RUNNING', 'SAFE_HOLD')
 LAGS = [round(SETTINGS['delay_search_s'][0] + k * SETTINGS['delay_step_s'], 6)
@@ -182,6 +188,13 @@ class ValidationAccumulator:
         while self.pending_cycles and self.pending_cycles[0][0]['host_s'] < host:
             self._process_cycle(*self.pending_cycles.popleft())
         name = record.get('event')
+        if name == 'cycle' and record.get('t_ms') is not None:
+            self.rb_samples.append((host, record.get('i_eload')))
+        if name in ('cycle', 'cmd'):
+            self.rb_changes.append((host, record.get('setpoint_A')))
+        # A readback is paired once every ESP32 sample that could be its nearest has been read.
+        while self.readback_pending and self.readback_pending[0]['host_s'] + eload_readback.PAIR_MAX_DT_S < host:
+            self._pair_readback(self.readback_pending.popleft())
         self.first_host = host if self.first_host is None else self.first_host
         self.last_host = host
         if name == 'cmd':
@@ -195,6 +208,16 @@ class ValidationAccumulator:
             self.connected = True
         elif name in ('DISCONNECT_PROBE', 'OFF'):
             self.connected = False
+        elif name == 'eload_readback':
+            if _finite(record.get('measured_A')):
+                self.readback_pending.append(record)
+                self.readback_n += 1
+                if _finite(record.get('query_s')):
+                    self.readback_max_query = max(self.readback_max_query, record['query_s'])
+        elif name in ('ELOAD_READBACK_DISABLED', 'ELOAD_READBACK_ERROR'):
+            self.readback_events[name] += 1
+            if name == 'ELOAD_READBACK_DISABLED':
+                self.readback_disabled_reason = record.get('reason')
         elif name == 'OCV_CHECK':
             self.ocv_checks.append({k: record.get(k) for k in (
                 'host_s', 'rest_s', 'v_cell_V', 'i_cell_A', 'ocv_soc', 'cc_soc', 'soc_difference_pp',
@@ -225,6 +248,8 @@ class ValidationAccumulator:
         """End of a finished log: process waiting cycles, and match waiting commands to the last TORCS sample."""
         while self.pending_cycles:
             self._process_cycle(*self.pending_cycles.popleft())
+        while self.readback_pending:
+            self._pair_readback(self.readback_pending.popleft())
         while self.pending_gain:
             self._resolve_gain(*self.pending_gain.popleft())
 
@@ -255,6 +280,18 @@ class ValidationAccumulator:
         self.clamp_n = self.clamp_above = self.clamp_below = 0
         self.ocv_checks = collections.deque(maxlen=50)
         self.latest_chain = None
+        # BK8500 readback vs ESP32 CH1
+        self.rb_samples = collections.deque(maxlen=200)      # (host, CH1) of recent cycles: 20 s at 10 Hz
+        self.rb_changes = collections.deque(maxlen=600)      # (host, setpoint) of recent cycles and commands
+        self.readback_pending = collections.deque()
+        self.readback_n = self.readback_paired = 0
+        self.readback_max_query = 0.0
+        self.readback_max_dt = 0.0
+        self.readback_events = collections.Counter()
+        self.readback_disabled_reason = None
+        self.readback_diff = {k: AbsHistogram() for k in ('all', 'steady')}
+        self.readback_fit = LinearFit()
+        self.readback_latest = None
 
     def _reset_telemetry(self):
         self.tel_hosts = collections.deque(maxlen=3000)
@@ -408,6 +445,40 @@ class ValidationAccumulator:
                 if setpoint > 0.2:
                     self.ch1_fit.add(setpoint, i_eload)
 
+    def _pair_readback(self, record):
+        row = eload_readback.pair_readbacks([record], list(self.rb_samples), list(self.rb_changes))[0]
+        self.readback_latest = row
+        if not row['paired']:
+            return
+        self.readback_paired += 1
+        self.readback_max_dt = max(self.readback_max_dt, abs(row['dt_s']))
+        self.readback_diff['all'].add(row['diff_A'])
+        if row['steady']:
+            self.readback_diff['steady'].add(row['diff_A'])
+            self.readback_fit.add(row['bk8500_A'], row['esp32_ch1_A'])
+
+    def readback_summary(self):
+        def metrics(h):
+            if not h.n:
+                return {'n': 0}
+            return {'n': h.n, 'mean_offset_A': h.total / h.n, 'MAE_A': h.total_abs / h.n,
+                    'RMSE_A': math.sqrt(h.total_sq / h.n), 'max_abs_A': h.max_abs, 'p95_abs_A': h.percentile_abs(0.95)}
+        fit = self.readback_fit.result()
+        if fit is None:
+            sign = {'status': 'NOT_ASSESSED', 'reason': 'fewer than 10 steady pairs or span <= 0.2 A',
+                    'n': self.readback_fit.n}
+        else:
+            sign = {'status': 'CONSISTENT' if fit['slope'] > 0 else 'SIGN_MISMATCH', 'slope': fit['slope'],
+                    'intercept_A': fit['intercept_A'], 'n': fit['n']}
+        return {'readbacks': self.readback_n, 'paired': self.readback_paired,
+                'all': metrics(self.readback_diff['all']), 'steady': metrics(self.readback_diff['steady']),
+                'sign_check': sign, 'max_pair_dt_s': self.readback_max_dt if self.readback_paired else None,
+                'max_query_s': self.readback_max_query if self.readback_n else None,
+                'errors': self.readback_events['ELOAD_READBACK_ERROR'],
+                'disabled_reason': self.readback_disabled_reason, 'latest': self.readback_latest,
+                'basis': 'measured (BK8500 readback) vs measured (ESP32 CH1); difference = BK8500 - CH1. Neither is '
+                         'a calibrated reference; steady pairs exclude timing differences'}
+
     def _add_delay(self, host, measured):
         """Accumulate the squared error of each lag (zero-order hold of the finite requests)."""
         cmds = [(c[0], c[1]) for c in self.commands if _finite(c[1])]
@@ -472,7 +543,8 @@ class ValidationAccumulator:
                                     'fit': self.ch1_fit.result(),
                                     'basis': 'ESP32 CH1 vs the commanded setpoint; consistency only (no readback)'},
                 'pre_arm_offsets_A': {k: h.median() for k, h in self.offsets.items()},
-                'pre_arm_samples': self.offsets['i_cell'].n},
+                'pre_arm_samples': self.offsets['i_cell'].n,
+                'bk8500_vs_ch1': self.readback_summary()},
             'scaling': {
                 'demand_gain': gain,
                 'gain_check': {'compared': self.gain_n, 'outside_tolerance': self.gain_outside,

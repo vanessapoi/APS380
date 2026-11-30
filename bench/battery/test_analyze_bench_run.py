@@ -320,5 +320,86 @@ class OutputTests(AnalyzeTestCase):
         self.assertTrue((self.out / 'runs_overview.csv').exists())
 
 
+class DataSourceLabelTests(AnalyzeTestCase):
+    """H-3: mock results can not be mistaken for physical measurements; candidate runs are marked."""
+
+    def set_config(self, run, **fields):
+        cfg = json.loads((run / 'config.json').read_text(encoding='utf-8'))
+        cfg.update(fields)
+        (run / 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
+
+    def report(self, run):
+        return (self.out / run.name / 'report.md').read_text(encoding='utf-8')
+
+    def test_mock_run_is_labelled_simulated(self):
+        run = make_run(self.root)
+        s = self.analyze(run)
+        text = self.report(run)
+        self.assertTrue(text.splitlines()[2].startswith('**DEVICE: MOCK'))
+        self.assertIn('NOT physical measurements', text)
+        basis_cells = [line.rsplit('|', 2)[-2].strip() for line in text.splitlines() if line.startswith('| ')][1:]
+        self.assertTrue(basis_cells)
+        self.assertFalse([c for c in basis_cells if 'measured' in c and 'simulated' not in c], basis_cells)
+        summary = json.loads((self.out / run.name / 'summary.json').read_text(encoding='utf-8'))
+        self.assertEqual(summary['data_source']['device'], 'MOCK')
+        self.assertFalse(summary['data_source']['physical_measurement'])
+        self.assertTrue(summary['limitations'][0].startswith('DEVICE: MOCK'))
+        self.assertEqual(summary['settings']['data_source'], 'MOCK')
+
+        def bases(obj):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k == 'basis' and isinstance(v, str):
+                        yield v
+                    else:
+                        yield from bases(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    yield from bases(v)
+        self.assertFalse([b for b in bases(summary) if 'measured' in b and 'simulated' not in b])
+        self.assertEqual(s['data_source']['device'], 'MOCK')
+
+    def test_hardware_run_keeps_measured(self):
+        run = make_run(self.root)
+        self.set_config(run, device='hardware')
+        self.analyze(run)
+        text = self.report(run)
+        self.assertTrue(text.splitlines()[2].startswith('**DEVICE: HARDWARE'))
+        self.assertIn('| measured vs commanded |', text)
+        self.assertNotIn('simulated', text)
+
+    def test_missing_device_is_unknown(self):
+        run = make_run(self.root)
+        cfg = json.loads((run / 'config.json').read_text(encoding='utf-8'))
+        del cfg['device']
+        (run / 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
+        self.analyze(run)
+        self.assertIn('DEVICE: UNKNOWN', self.report(run))
+
+    def test_candidate_and_charge_runs_are_marked_and_grouped_apart(self):
+        base = make_run(self.root, name='20990101_000000')
+        cand = make_run(self.root, name='20990101_010000')
+        self.set_config(cand, temperature_sop_candidate={'label': 'x'}, mock_temperature_C=5.0, charge_sop=True)
+        self.analyze(base)
+        s = self.analyze(cand)
+        text = self.report(cand)
+        self.assertIn('LITERATURE-BASED CANDIDATE - NOT VALIDATED ON EVE INR18650/35V', text)
+        self.assertIn('injected mock temperature 5.0 C', text)
+        self.assertIn('CHARGE-SIDE SOP', text)
+        self.assertIn('temperature SOP candidate', text)
+        self.assertTrue(s['settings']['temperature_sop_candidate'] and s['settings']['charge_sop'])
+        an.main(['--root', str(self.root), '--output-dir', str(self.out), '--no-plots'])
+        with (self.out / 'runs_overview.csv').open(encoding='utf-8', newline='') as stream:
+            rows = {r['run']: r for r in csv.DictReader(stream)}
+        self.assertNotEqual(rows[base.name]['config_group'], rows[cand.name]['config_group'])
+        self.assertEqual(rows[cand.name]['temperature_sop_candidate'], 'True')
+
+    def test_mock_plots_written_with_labels(self):
+        run = make_run(self.root)
+        s = self.analyze(run, plots=True)
+        self.assertTrue(s['figures'])
+        self.assertEqual(s['settings']['data_source'], 'MOCK')
+
+
 if __name__ == '__main__':
     unittest.main()

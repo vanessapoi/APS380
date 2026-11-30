@@ -21,8 +21,9 @@ Every value in a snapshot is a "reading": value, unit, kind, source, timestamp, 
     kind: measured (ESP32, hardware) | mock (MockBench stand-in for the ESP32) | commanded (bench
           requests and setpoints) | simulated (TORCS vehicle model) | computed (arithmetic on the
           above) | estimate (SOC, SOP, propulsion fraction) | not_available
-Values that are not recorded (temperature while the RTD is disabled, BK8500 or PSU readback, gear)
-stay NOT AVAILABLE; nothing is filled in. Run energy totals (EnergyTotals) and the vehicle drive
+Values that are not recorded (temperature while the RTD is disabled, PSU readback, gear, and the BK8500
+readback unless the run enabled --eload-readback-hz) stay NOT AVAILABLE; nothing is filled in, and a
+commanded setpoint is never shown in place of a reading. Run energy totals (EnergyTotals) and the vehicle drive
 state (classify_drive; direction only INFERRED) are derived from records that are already logged. Timestamps are the bench PC's perf_counter, so ages are
 only meaningful when this process runs on the same PC as the bench.
 """
@@ -40,6 +41,7 @@ for extra in (HERE, HERE.parent / 'esp32'):
         sys.path.insert(0, str(extra))
 
 from analyze_bench_run import SETTINGS as ANALYSIS_SETTINGS, as_of  # noqa: E402  P0-3 alignment rules
+import eload_readback                                               # noqa: E402  BK8500 vs CH1 pairing rules
 from esp32_monitor import ParseError, parse_line                    # noqa: E402  ESP32 protocol parser
 import soc_continuity                                               # noqa: E402  run start times
 
@@ -151,7 +153,11 @@ TELEMETRY_FIELDS = ('received_qpc_s', 'time_s', 'speed_mps', 'longitudinal_mps',
                     'vehicle_limit_error', 'demand_gain', 'bench_state', 'session_id', 'sequence', 'continuity_break',
                     # unified battery SOC (--unified-soc): what the simulator reports it used, and the source
                     'vehicle_limit_battery_soc', 'vehicle_limit_cell_soc_mode', 'vehicle_limit_soc_sent',
-                    'battery_state_source')
+                    'battery_state_source',
+                    # literature-based temperature SOP candidate (mock/simulation only; absent otherwise)
+                    'sop_temperature_model', 'sop_temperature_label', 'sop_temperature_input_C',
+                    'sop_temperature_status', 'sop_temperature_k', 'sop_r_cell_ohm', 'sop_r_fixed_ohm',
+                    'sop_r_effective_ohm', 'sop_temperature_range_C', 'sop_binding')
 
 
 class EnergyTotals:
@@ -298,15 +304,16 @@ def classify_drive(row, unvalidated=None):
 class Buffers:
     """Bounded history of one run. Sizes are per stream; old entries drop off the left."""
 
-    def __init__(self, esp32=6000, cycles=6000, commands=12000, telemetry=6000, events=500):
+    def __init__(self, esp32=6000, cycles=6000, commands=12000, telemetry=6000, events=500, readbacks=6000):
         self.esp32 = collections.deque(maxlen=esp32)          # 10 Hz -> 10 min
         self.cycles = collections.deque(maxlen=cycles)        # 10 Hz -> 10 min
         self.commands = collections.deque(maxlen=commands)    # 20 Hz -> 10 min
         self.telemetry = collections.deque(maxlen=telemetry)  # 50 Hz -> 2 min (only selected fields are kept)
         self.events = collections.deque(maxlen=events)        # bench events, ESP32 events, layer notices
+        self.readbacks = collections.deque(maxlen=readbacks)  # optional BK8500 readback (<= 10 Hz) -> >= 10 min
 
     def sizes(self):
-        return {k: len(getattr(self, k)) for k in ('esp32', 'cycles', 'commands', 'telemetry', 'events')}
+        return {k: len(getattr(self, k)) for k in ('esp32', 'cycles', 'commands', 'telemetry', 'events', 'readbacks')}
 
 
 class BenchLive:
@@ -366,6 +373,7 @@ class BenchLive:
         self.esp32_alarms = {}            # active firmware EVENT codes (SET without CLEAR)
         self.receiver_state = None
         self.markers = {}                 # last ARMED/CELL_CONNECTED/RUNNING/SAFE_HOLD/OFF/... event
+        self.readback_disabled = None     # ELOAD_READBACK_DISABLED record, if the bench stopped the readback
         self.soc_final = self.soc_final_unavailable = self.last_ocv_check = None
         for listener in self.listeners:
             listener.on_reset('run')
@@ -416,6 +424,8 @@ class BenchLive:
         elif name == 'control':
             self.buf.cycles.clear()
             self.buf.commands.clear()
+            self.buf.readbacks.clear()
+            self.readback_disabled = None
             self.energy.reset_cell()
             self.markers, self.soc_final, self.soc_final_unavailable, self.last_ocv_check = {}, None, None, None
         else:
@@ -467,8 +477,15 @@ class BenchLive:
                 self.energy.on_cycle(record)
         elif name == 'cmd':
             self.buf.commands.append(record)
+        elif name == 'eload_readback':
+            if _finite(record.get('measured_A')):
+                self.buf.readbacks.append(record)
+            else:
+                self.invalid['control'] += 1
         else:
             self.markers[name] = record
+            if name == 'ELOAD_READBACK_DISABLED':
+                self.readback_disabled = record
             if name == 'SOC_FINAL':
                 self.soc_final = record
             elif name == 'SOC_FINAL_UNAVAILABLE':
@@ -519,7 +536,8 @@ class BenchLive:
         cycle = self.buf.cycles[-1] if self.buf.cycles else None
         if raw is not None and (cycle is None or raw['host_s'] >= cycle['host_s'] - lim['esp32_stale_s']):
             return {'host_s': raw['host_s'], 't_ms': raw['t_ms'], 'i_eload': raw.get('i1_A'), 'i_psu': raw.get('i2_A'),
-                    'i_cell': raw.get('i3_A'), 'v_cell': raw.get('vbus3_V'), 'temp_C': raw.get('temp_C'),
+                    'i_cell': raw.get('i3_A'), 'v_cell': raw.get('vbus3_V'),
+                    'temp_C': raw.get('temp_C') if temperature_valid(raw) else None,
                     'state': raw.get('state'), 'source': 'esp32_raw_log'}
         if cycle is not None:
             return {'host_s': cycle['host_s'], 't_ms': cycle['t_ms'], 'i_eload': cycle.get('i_eload'),
@@ -577,7 +595,8 @@ class BenchLive:
         residual = (s['i_psu'] - s['i_eload'] - s['i_cell']) if s and all(
             _finite(s.get(k)) for k in ('i_psu', 'i_eload', 'i_cell')) else None
         temp = (reading(s['temp_C'], 'C', meas_kind, s['source'], s['host_s'], now, stale_s)
-                if s and _finite(s.get('temp_C')) else unavailable('C', 'not measured: the RTD is disabled'))
+                if s and _finite(s.get('temp_C')) else
+                unavailable('C', 'no valid sensor reading (RTD disabled, faulted or out of range)'))
         cell = {'voltage_V': m('v_cell', 'V'), 'current_A': m('i_cell', 'A'),
                 'power_W': reading(power, 'W', 'computed',
                                    'derived: V x I (MOCK bench)' if meas_kind == 'mock' else 'derived: V x I (ESP32)',
@@ -630,7 +649,8 @@ class BenchLive:
                'voltage_constraint_A': t('sop_voltage_constraint_A', 'A', 'estimate'),
                'soc_budget_constraint_A': t('sop_soc_budget_constraint_A', 'A', 'estimate'),
                'ocv_candidate_V': t('sop_ocv_candidate_V', 'V', 'estimate', note='model OCV, not a measurement'),
-               'model_valid': t('sop_model_valid', '', 'estimate'), 'reason': t('sop_reason', '', 'estimate')}
+               'model_valid': t('sop_model_valid', '', 'estimate'), 'reason': t('sop_reason', '', 'estimate'),
+               'temperature_candidate': self._temperature_candidate(tel, t)}
         cause = self.limit_cause(tel, lim['limited_fraction']) if tel else None
         propulsion = {'requested_fraction': t('vehicle_limit_requested_fraction', 'fraction', 'estimate'),
                       'applied_fraction': t('vehicle_limit_applied_fraction', 'fraction', 'commanded',
@@ -704,12 +724,78 @@ class BenchLive:
         derived = {'kcl_residual_A': reading(residual, 'A', 'computed', 'derived: PSU - e-load - cell (ESP32)',
                                              s and s['host_s'], now, stale_s),
                    'tracking_error_A': tracking}
-        readback = {'bk8500_current_A': unavailable('A', 'BK8500 readback is not recorded by the bench'),
-                    'psu_current_A': unavailable('A', 'PSU readback is not recorded; ESP32 CH2 is the PSU-side '
-                                                      'measurement')}
+        readback = self._readback(cfg, meas_kind, now)
         return {'run': self._run_info(now), 'cell': cell, 'channels': channels, 'currents': currents,
                 'soc': soc, 'sop': sop, 'propulsion': propulsion, 'vehicle': vehicle, 'bench': bench,
                 'derived': derived, 'readback': readback, 'energy': energy, 'health': self._health(now, lim)}
+
+    @staticmethod
+    def _temperature_candidate(tel, t):
+        """Literature-based temperature SOP candidate values, or None when the run does not use it."""
+        if not tel or tel.get('sop_temperature_model') != 'literature_candidate':
+            return None
+        note = 'LITERATURE-BASED CANDIDATE, NOT VALIDATED ON EVE INR18650/35V'
+        return {'label': tel.get('sop_temperature_label'), 'range_C': tel.get('sop_temperature_range_C'),
+                'input_C': t('sop_temperature_input_C', 'C', 'mock', note='injected mock temperature, not a measurement'),
+                'status': t('sop_temperature_status', '', 'computed'),
+                'k': t('sop_temperature_k', '', 'estimate', note=note),
+                'r_cell_ohm': t('sop_r_cell_ohm', 'ohm', 'estimate', note='assumed 25 C cell share x k(T)'),
+                'r_fixed_ohm': t('sop_r_fixed_ohm', 'ohm', 'estimate', note='temperature independent: wiring, shunt, contacts'),
+                'r_effective_ohm': t('sop_r_effective_ohm', 'ohm', 'estimate', note=note),
+                'binding': t('sop_binding', '', 'computed')}
+
+    def readback_pairs(self, start=None):
+        """BK8500 readbacks in the buffers paired with ESP32 CH1 (eload_readback.pair_readbacks rules)."""
+        readbacks = [r for r in self.buf.readbacks if start is None or r['host_s'] >= start]
+        if not readbacks:
+            return []
+        samples = [(c['host_s'], c.get('i_eload')) for c in self.buf.cycles]
+        changes = sorted([(c['host_s'], c.get('setpoint_A')) for c in self.buf.commands] + samples_setpoints(
+            self.buf.cycles), key=lambda x: x[0])
+        return eload_readback.pair_readbacks(readbacks, samples, changes)
+
+    def _readback(self, cfg, meas_kind, now):
+        """BK8500 measured-current readback: reading, its difference to ESP32 CH1, and the readback status."""
+        psu = unavailable('A', 'PSU readback is not recorded; ESP32 CH2 is the PSU-side measurement')
+        rb_cfg = cfg.get('eload_readback') if isinstance(cfg.get('eload_readback'), dict) else None
+        source = 'bk8500_readback (MOCK bench)' if meas_kind == 'mock' else 'bk8500_readback'
+        if not (rb_cfg and rb_cfg.get('enabled')):
+            why = ('BK8500 readback not enabled in this run (--eload-readback-hz 0)' if rb_cfg is not None
+                   else 'BK8500 readback is not recorded by the bench in this run')
+            na = unavailable('A', why, source)
+            return {'bk8500_current_A': na, 'bk8500_voltage_V': unavailable('V', why, source),
+                    'bk8500_minus_ch1_A': unavailable('A', why, source), 'status': 'NOT ENABLED',
+                    'status_note': why, 'rate_hz': None, 'psu_current_A': psu}
+        rate = rb_cfg.get('rate_hz') if _finite(rb_cfg.get('rate_hz')) else 1.0
+        stale_after = max(3.0 / rate, 1.0)
+        last = self.buf.readbacks[-1] if self.buf.readbacks else None
+        if self.readback_disabled is not None:
+            status, note = 'STOPPED', str(self.readback_disabled.get('reason'))
+        elif 'ELOAD_READBACK_STATS' in self.markers:
+            status, note = 'FINISHED', 'the bench closed the readback at the end of the run'
+        elif last is None:
+            status, note = 'WAITING', 'no readback recorded yet'
+        else:
+            status, note = 'ACTIVE', f'{rate:g} Hz poll, analysis only (not a safety input)'
+        if last is None:
+            na = unavailable('A', note, source)
+            current, voltage, diff = na, unavailable('V', note, source), unavailable('A', note, source)
+        else:
+            current = reading(last['measured_A'], 'A', meas_kind, source, last['host_s'], now, stale_after,
+                              'current the e-load reports it sinks (BK8500 0x5F)')
+            voltage = reading(last.get('voltage_V'), 'V', meas_kind, source, last['host_s'], now, stale_after,
+                              'e-load terminal voltage')
+            pair = self.readback_pairs(start=last['host_s'] - 1e-9)
+            pair = pair[-1] if pair else None
+            if pair and pair['paired']:
+                diff = reading(pair['diff_A'], 'A', 'computed', 'derived: BK8500 - ESP32 CH1', last['host_s'], now,
+                               stale_after, f"nearest ESP32 sample {1000 * pair['dt_s']:+.0f} ms; "
+                               + ('steady setpoint' if pair['steady'] else 'setpoint changing: includes timing'))
+            else:
+                diff = unavailable('A', f'no ESP32 sample within {1000 * eload_readback.PAIR_MAX_DT_S:.0f} ms of the '
+                                        'latest readback', 'derived: BK8500 - ESP32 CH1')
+        return {'bk8500_current_A': current, 'bk8500_voltage_V': voltage, 'bk8500_minus_ch1_A': diff,
+                'status': status, 'status_note': note, 'rate_hz': rate, 'psu_current_A': psu}
 
     def _run_info(self, now):
         cfg = self.config or {}
@@ -767,6 +853,15 @@ class BenchLive:
                     'eload_ch1_A': lambda v, i, e, p: e, 'psu_ch2_A': lambda v, i, e, p: p,
                     'kcl_residual_A': lambda v, i, e, p: (p - e - i) if all(_finite(x) for x in (p, e, i)) else None}
             return [(h, pick[series](v, i, e, p)) for h, v, i, e, p in rows]
+        if series == 'temperature_C':      # valid sensor readings only; empty while the RTD is disabled
+            return [(r['host_s'], r['temp_C']) for r in self.buf.esp32
+                    if r['host_s'] >= start and temperature_valid(r)]
+        if series == 'bk8500_A':
+            return [(r['host_s'], r['measured_A']) for r in self.buf.readbacks if r['host_s'] >= start]
+        if series in ('bk8500_minus_ch1_A', 'bk8500_minus_ch1_steady_A'):
+            steady_only = series == 'bk8500_minus_ch1_steady_A'
+            return [(r['host_s'], r['diff_A']) for r in self.readback_pairs(start)
+                    if r['paired'] and (r['steady'] or not steady_only)]
         if series in ('requested_A', 'demand_raw_A', 'eload_setpoint_A', 'applied_A'):
             key = {'requested_A': 'request_A', 'demand_raw_A': 'demand_raw_A', 'eload_setpoint_A': 'setpoint_A'}
             out = []
@@ -810,7 +905,23 @@ class BenchLive:
               'requested_A', 'demand_raw_A', 'eload_setpoint_A', 'applied_A', 'tracking_error_A', 'measured_soc',
               'sop_max_discharge_W', 'requested_fraction', 'applied_fraction', 'speed_kmh', 'motor_power_kW',
               'motor_torque_Nm', 'throttle', 'brake', 'pre_gain_torcs_A', 'sop_max_discharge_A',
-              'sop_voltage_constraint_A', 'sop_soc_budget_constraint_A')
+              'sop_voltage_constraint_A', 'sop_soc_budget_constraint_A', 'temperature_C', 'bk8500_A',
+              'bk8500_minus_ch1_A', 'bk8500_minus_ch1_steady_A')
+
+
+TEMPERATURE_RANGE_C = (-20.0, 80.0)   # outside this a reading is a sensor or wiring fault, not a cell temperature
+
+
+def temperature_valid(row):
+    """True for a usable ESP32 temperature: finite, no RTD fault flag, and physically plausible for the cell."""
+    temp, fault = row.get('temp_C'), row.get('rtd_fault')
+    return (_finite(temp) and TEMPERATURE_RANGE_C[0] <= temp <= TEMPERATURE_RANGE_C[1]
+            and not (_finite(fault) and fault != 0))
+
+
+def samples_setpoints(cycles):
+    """(host_s, setpoint_A) of the bench cycle records (the setpoint in force at each ESP32 sample)."""
+    return [(c['host_s'], c.get('setpoint_A')) for c in cycles]
 
 
 # ---------------------------------------------------------------------------------------------- console

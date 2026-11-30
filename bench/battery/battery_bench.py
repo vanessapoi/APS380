@@ -122,6 +122,7 @@ class Sample:
     state: str
     src: str
     temp_C: float = math.nan   # ESP32 RTD temperature; NaN while the RTD is disabled (not used by control)
+    rtd_fault: object = None   # ESP32 RTD fault flag (int) when reported (not used by control)
 
     @classmethod
     def from_row(cls, row, cell_positive='charging'):
@@ -131,7 +132,7 @@ class Sample:
                    i_psu=row.get('i2_A', math.nan),
                    i_cell=i3 if cell_positive == 'charging' else -i3,
                    v_cell=row.get('vbus3_V', math.nan), state=row['state'], src=row['src'],
-                   temp_C=temp if isinstance(temp, (int, float)) else math.nan)
+                   temp_C=temp if isinstance(temp, (int, float)) else math.nan, rtd_fault=row.get('rtd_fault'))
 
 
 def check_sample(sample, now_s, limits, phase):
@@ -578,7 +579,29 @@ def bench_config(args, feedback_info=None):
         'scaling': getattr(args, 'scaling_summary', None),
         # The measured cell SOC is the TORCS vehicle battery state (APS380_CELL_SOC=1).
         'unified_soc': bool(getattr(args, 'unified_soc', False)),
+        # Charge-side SOP caps TORCS regeneration (mock only; details in feedback.charge_sop).
+        'charge_sop': bool(getattr(args, 'charge_sop', False)),
+        # Optional BK8500 measured-current readback (eload_readback.py); analysis only, not a safety input.
+        'eload_readback': eload_readback_config(args),
+        **({'temperature_sop_candidate': getattr(args, 'temperature_candidate_info', None),
+            'mock_temperature_C': args.mock_temperature_C}
+           if getattr(args, 'temperature_sop_candidate', False) else {}),
     }
+
+
+def eload_readback_config(args):
+    rate = getattr(args, 'eload_readback_hz', 0.0) or 0.0
+    if not rate:
+        return {'enabled': False}
+    import eload_readback as er
+    return {'enabled': True, 'rate_hz': rate, 'event': 'eload_readback', 'command': 'BK8500 0x5F measure',
+            'baud': args.eload_baud if args.device == 'hardware' else None,
+            'source': 'MockBench (simulated e-load current)' if args.device == 'mock' else 'BK8500 instrument',
+            'poll_states': list(er.POLL_STATES), 'max_timeout_s': er.MAX_TIMEOUT_S,
+            'slot_margin_s': er.SLOT_MARGIN_S, 'pair_max_dt_s': er.PAIR_MAX_DT_S,
+            'sign': 'nonnegative current into the e-load (same sense as ESP32 CH1); diff = BK8500 - CH1',
+            'timestamp': 'midpoint of the query on the bench perf_counter clock (+/- query_s / 2)',
+            'safety_role': 'none: control and safety never read it; it disables itself on a timeout'}
 
 
 def shutdown_error(ctrl, stage, exc, log=print):
@@ -655,6 +678,18 @@ class Bk8500Load:
     def measure(self):
         return self._retry(self.device.measure)
 
+    def measure_once(self, timeout_s):
+        """One measurement query (0x5F) with the serial read timeout capped to timeout_s; no retry.
+
+        Used only by the optional readback (eload_readback.py), never by control or safety.
+        The link timeout is restored afterwards, also on error."""
+        previous = self.link.timeout
+        self.link.timeout = timeout_s
+        try:
+            return self.device.measure()
+        finally:
+            self.link.timeout = previous
+
     def close(self):
         try:
             self.device.query(0x20, b'\x00', setter=True)  # back to LOCAL so the front panel works
@@ -679,6 +714,11 @@ class MockBench:
         self.clock = clock
         self.t_ms = 0
         self.overrides = {}
+        self.readback_offset_A = 0.0     # tests only: a mock BK8500 reading offset against the mock CH1
+        # Injected mock temperature (MOCK TEMP console command / --mock-temperature-C); NaN = not reported,
+        # like the ESP32 with the RTD disabled. Only the opt-in temperature SOP candidate reads it.
+        self.temp_C = math.nan
+        self.rtd_fault = None
 
     # load interface
     def set_current(self, amps):
@@ -692,9 +732,16 @@ class MockBench:
     def close(self):
         pass
 
+    def measure_once(self, timeout_s):
+        """Mock BK8500 measurement (0x5F): the current the mock e-load sinks, at its terminal voltage."""
+        _i_psu, i_load, _i_cell, v = self._currents()
+        measured = i_load + self.readback_offset_A if self.load_on else 0.0
+        return {'voltage_V': v, 'measured_A': measured, 'power_W': v * measured, 'input_on': self.load_on,
+                'remote_enabled': True, 'status': 0}
+
     # sensing
-    def sample(self):
-        self.t_ms += 100
+    def _currents(self):
+        """(i_psu, i_load, i_cell, v) of the mock circuit for the present switch and setpoint state."""
         demand = self.load_A if self.load_on else 0.0
         if self.cell_connected:
             i_psu = self.psu_A if self.psu_on else 0.0   # PSU in CC (voltage limit above the cell)
@@ -707,8 +754,13 @@ class MockBench:
             i_cell, v = 0.0, self.psu_cv
         else:
             i_psu = i_load = i_cell = v = 0.0
+        return i_psu, i_load, i_cell, v
+
+    def sample(self):
+        self.t_ms += 100
+        i_psu, i_load, i_cell, v = self._currents()
         row = dict(host_s=self.clock(), t_ms=self.t_ms, i1_A=i_load, i2_A=i_psu, i3_A=i_cell,
-                   vbus3_V=v, state='OK', src='HW')
+                   vbus3_V=v, state='OK', src='HW', temp_C=self.temp_C, rtd_fault=self.rtd_fault)
         row.update(self.overrides)
         return Sample.from_row(row, 'charging')
 
@@ -732,6 +784,9 @@ def parse_args(argv=None):
     ap.add_argument('--eload-baud', type=int, choices=(4800, 9600, 19200, 38400), default=9600,
                     help='Must match the BK8500 front-panel setting (38400 is the fastest the 8500 offers)')
     ap.add_argument('--command-hz', type=float, default=10.0, help='E-load command rate in RUNNING (1-30)')
+    ap.add_argument('--eload-readback-hz', type=float, default=0.0,
+                    help='Poll the BK8500 measured current at this rate for analysis (0 = off, the default; at most '
+                         'half of --command-hz). Not a safety input; it stops itself if it could delay commands.')
     ap.add_argument('--demand', choices=('manual', 'torcs'), default='manual',
                     help='manual: SET <A>; torcs: follow live TORCS cell demand')
     ap.add_argument('--torcs', choices=('g29', 'keyboard', 'ai', 'listen'), default='g29',
@@ -761,6 +816,19 @@ def parse_args(argv=None):
     ap.add_argument('--ocv-min-rest-s', type=float, default=60.0,
                     help='Shortest measured rest (s) for an "approximate" OCV CHECK (default 60)')
     ap.add_argument('--sop-config', type=Path, help='Rint SOP parameters (default bench/battery/rint_sop_bench.json)')
+    ap.add_argument('--temperature-sop-candidate', action='store_true',
+                    help='MOCK ONLY: literature-based candidate temperature-dependent cell resistance in the SOP '
+                         '(temperature_sop.py; NOT VALIDATED ON EVE INR18650/35V). Needs --mock-temperature-C')
+    ap.add_argument('--candidate-cell-resistance-ohm', type=float,
+                    help='With --temperature-sop-candidate: assumed 25 C cell share of R0 (default from '
+                         'temperature_sop_candidate.json); an assumption, not a measurement')
+    ap.add_argument('--mock-temperature-C', type=float,
+                    help='MOCK ONLY: injected cell temperature of the mock bench (change it live with MOCK TEMP <C>)')
+    ap.add_argument('--charge-sop', action='store_true',
+                    help='MOCK ONLY (pending review for the physical bench): charge-side Rint SOP limits TORCS '
+                         'regeneration (brake pedal and lift-off) so the cell charge request stays within the '
+                         'voltage/current headroom (charge_sop_bench.json). Needs --propulsion-feedback')
+    ap.add_argument('--charge-sop-config', type=Path, help='Charge SOP parameters (default bench/battery/charge_sop_bench.json)')
     ap.add_argument('--output-dir', type=Path)
     args = ap.parse_args(argv)
     if args.propulsion_feedback:
@@ -782,6 +850,12 @@ def parse_args(argv=None):
         ap.error('--ocv-min-rest-s must be in [30, 3600]')
     if not 1 <= args.command_hz <= 30:
         ap.error('--command-hz must be in [1, 30]')
+    if args.eload_readback_hz != 0:
+        import eload_readback
+        problem = eload_readback.budget_error(args.eload_baud if args.device == 'hardware' else None,
+                                              args.command_hz, args.eload_readback_hz)
+        if problem:
+            ap.error(problem)
     if not (math.isfinite(args.demand_gain) and 0 < args.demand_gain <= 10):
         ap.error('--demand-gain must be in (0, 10]')
     if args.power_ratio is not None:
@@ -794,6 +868,26 @@ def parse_args(argv=None):
             ap.error(f'--power-ratio must be in (0, {power_scaling.MAX_POWER_RATIO:g}]')
     if args.unified_soc and not (args.propulsion_feedback and args.power_ratio is not None):
         ap.error('--unified-soc needs --propulsion-feedback and --power-ratio')
+    if args.temperature_sop_candidate:
+        if args.device != 'mock':
+            ap.error('--temperature-sop-candidate is for --device mock only (not reviewed for the physical bench)')
+        if not args.propulsion_feedback:
+            ap.error('--temperature-sop-candidate needs --propulsion-feedback')
+        if args.mock_temperature_C is None:
+            ap.error('--temperature-sop-candidate needs --mock-temperature-C (no temperature is assumed)')
+    elif args.candidate_cell_resistance_ohm is not None:
+        ap.error('--candidate-cell-resistance-ohm goes with --temperature-sop-candidate')
+    if args.mock_temperature_C is not None and args.device != 'mock':
+        ap.error('--mock-temperature-C is for --device mock only')
+    if args.charge_sop:
+        if args.device != 'mock':
+            ap.error('--charge-sop is for --device mock only (charging control not yet reviewed for the physical bench)')
+        if not args.propulsion_feedback:
+            ap.error('--charge-sop needs --propulsion-feedback')
+    elif args.charge_sop_config is not None:
+        ap.error('--charge-sop-config goes with --charge-sop')
+    if args.mock_temperature_C is not None and not math.isfinite(args.mock_temperature_C):
+        ap.error('--mock-temperature-C must be a finite number (use MOCK TEMP NAN to test a missing reading)')
     if args.torcs_profile_dir is not None and not (args.demand == 'torcs' and args.torcs == 'ai'):
         ap.error('--torcs-profile-dir is for --demand torcs --torcs ai')
     if not (math.isfinite(args.demand_stale_s) and 0.1 <= args.demand_stale_s <= 2):
@@ -818,7 +912,7 @@ def parse_args(argv=None):
 
 HELP = ('Commands: ' + ARM_PHRASE + ' | CONNECTED | SET <cell A, + = charge> (manual) | NEUTRAL (0 A; in '
         'TORCS mode toggles a hold) | STOP | DISCONNECTED | STATUS | OCV CHECK | QUIT | RESET POWER (propulsion feedback) | '
-        '(mock only) PSU ON / PSU OFF / CELL ON / CELL OFF')
+        '(mock only) PSU ON / PSU OFF / CELL ON / CELL OFF / MOCK TEMP <C>|NAN|FAULT|OK')
 
 
 def start_torcs(args, out, feedback=None):
@@ -854,10 +948,13 @@ def start_torcs(args, out, feedback=None):
                    APS380_LIVE_REALTIME='1' if args.torcs == 'ai' else '0', APS380_TORCS_PROFILE=str(local),
                    APS380_AI_LOG=str(out / 'driver.csv'))
         env.pop('APS380_CELL_SOC', None)
+        env.pop('APS380_CHARGE_LIMIT', None)
         if feedback is not None:
             env['APS380_MOCK_POWER_LIMIT'] = '1'  # enable the native propulsion limiter
             if getattr(args, 'unified_soc', False):
                 env['APS380_CELL_SOC'] = '1'      # the measured cell SOC is the vehicle battery state
+            if getattr(args, 'charge_sop', False):
+                env['APS380_CHARGE_LIMIT'] = '1'  # charge-side SOP caps native regeneration (APS380POWER3/4)
         command = [str(RUNTIME / 'wtorcs.exe')]
         if args.torcs == 'ai':
             command += ['-r', str(local / 'race.xml')]
@@ -875,8 +972,19 @@ def start_torcs(args, out, feedback=None):
     return receiver, child, demand_fn
 
 
+def esp32_session(port, output_dir, link_factory=None, log=lambda msg: print('ESP32: ' + str(msg))):
+    """ESP32 reader for the bench: runs until the bench sets its stop_event (or the link fails).
+
+    No time limit: the standalone monitor's --duration bound would end the sample stream mid-run
+    (ESP32_STALE -> SAFE_HOLD with no samples to follow). The session is stopped in run()'s cleanup."""
+    import esp32_monitor
+    esp_args = esp32_monitor.parse_args(['--port', port, '--send', 'HDR', '--output-dir', str(output_dir)])
+    kwargs = {} if link_factory is None else {'link_factory': link_factory}
+    return esp32_monitor.Session(esp_args, log=log, until_stopped=True, **kwargs)
+
+
 def run(args):
-    import ocv_check                        # standard library only; the OCV curve is loaded only when needed
+    import ocv_check                       # standard library only; the OCV curve is loaded only when needed
     start_wall = dt.datetime.now()
     args.started_wall_time = start_wall.isoformat(timespec='microseconds')
     stamp = start_wall.strftime('%Y%m%d_%H%M%S')
@@ -892,7 +1000,15 @@ def run(args):
         ocv_policy_source = 'ocv_reference'
         import battery_feedback as bf
         sop_path = Path(args.sop_config or bf.DEFAULT_SOP_CONFIG)
-        params = bf.load_sop_parameters(sop_path)
+        configured_params = bf.load_sop_parameters(sop_path)
+        # The SOP may not assume more than this run's stage limits allow (tighter value wins; recorded).
+        params, sop_constraints = bf.constrain_to_bench(configured_params, args.limits)
+        charge_params = charge_constraints = charge_path = None
+        if getattr(args, 'charge_sop', False):
+            import charge_sop
+            charge_path = Path(args.charge_sop_config or bf.DEFAULT_CHARGE_SOP_CONFIG)
+            charge_params, charge_constraints = bf.constrain_charge_to_bench(
+                charge_sop.load_charge_parameters(charge_path), args.limits)
         if args.continue_from is not None:   # validated before any port or file is opened
             import soc_continuity
             try:
@@ -911,6 +1027,8 @@ def run(args):
     receiver = child = None
     if args.device == 'mock':
         bench = MockBench()
+        if args.mock_temperature_C is not None:
+            bench.temp_C = args.mock_temperature_C
         load = bench
         last_mock = [0.0]
 
@@ -920,10 +1038,7 @@ def run(args):
             last_mock[0] = time.perf_counter()
             return bench.sample()
     else:
-        import esp32_monitor
-        esp_args = esp32_monitor.parse_args(['--port', args.esp32_port, '--duration', '3600',
-                                             '--send', 'HDR', '--output-dir', str(out / 'esp32')])
-        session = esp32_monitor.Session(esp_args, log=lambda msg: print('ESP32: ' + str(msg)))
+        session = esp32_session(args.esp32_port, out / 'esp32')
         threading.Thread(target=session.read_loop, daemon=True, name='esp32').start()
         # Wait briefly for the first ESP32 line so a dead link is reported at startup, not at ARM.
         deadline = time.perf_counter() + 3.0
@@ -954,6 +1069,12 @@ def run(args):
             return Sample.from_row(row, args.cell_positive)
 
     ctrl = BenchController(load, args.limits)
+    readback = None
+    if args.eload_readback_hz:
+        import eload_readback
+        readback = eload_readback.EloadReadback(load.measure_once, args.eload_readback_hz, ctrl._append,
+                                                ctrl.clock, baud=args.eload_baud if args.device == 'hardware'
+                                                else None)
     args.ocv_check_policy = dict(dataclasses.asdict(ocv_policy), source=ocv_policy_source)
     rest = ocv_check.RestTracker(ocv_policy)
     observer = feedback = feedback_info = None
@@ -968,13 +1089,47 @@ def run(args):
         observer = bf.MeasuredSocObserver(params.capacity_Ah, initial,
                                           stale_s=max(0.5, args.limits.esp32_stale_s),
                                           on_event=lambda name, **fields: ctrl._event(name, **fields))
-        policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state)
-        # --unified-soc: every feedback packet also carries the measured cell SOC (APS380POWER2).
-        feedback = PowerFeedback(policy, send_soc=bool(args.unified_soc))
+        temperature_model = None
+        if args.temperature_sop_candidate:
+            import temperature_sop
+            try:
+                temperature_model = temperature_sop.TemperatureCandidate.load(
+                    params.soc_budget_horizon_s, cell_resistance_ohm=args.candidate_cell_resistance_ohm)
+                temperature_model.resistance(25.0, params.r0_ohm)
+            except temperature_sop.CandidateConfigError as exc:
+                raise SystemExit(f'ERROR: {exc}\nNothing was started.')
+            args.temperature_candidate_info = temperature_model.describe()
+            print(f"TEMPERATURE SOP: {temperature_sop.LABEL.replace(chr(0x2014), '-')} (mock only). "
+                  f'Assumed cell share '
+                  f'{1000 * temperature_model.cell_resistance_25C_ohm:g} mOhm of R0 {1000 * params.r0_ohm:g} mOhm; '
+                  f'k(T) {dict(zip(temperature_model.points_C, (round(k, 3) for k in temperature_model.k_points)))}; '
+                  f'supported {temperature_model.range_C[0]:g}-{temperature_model.range_C[1]:g} C; '
+                  f'injected {args.mock_temperature_C:g} C.')
+        policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state,
+                                       temperature_model=temperature_model,
+                                       temperature_source=(lambda: ctrl.last_sample) if temperature_model else None,
+                                       charge_parameters=charge_params)
+        # --unified-soc: every feedback packet also carries the measured cell SOC (APS380POWER2/4).
+        # --charge-sop: every packet also carries the charge availability (APS380POWER3/4).
+        feedback = PowerFeedback(policy, send_soc=bool(args.unified_soc), send_charge=charge_params is not None)
         feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path, ocv_policy.min_rest_s,
                                                      ocv_policy.reference_rest_s, continuation),
                          'sop_config': str(sop_path), 'sop_parameters': dataclasses.asdict(params),
+                         'sop_configured_parameters': dataclasses.asdict(configured_params),
+                         'sop_runtime_constraints': sop_constraints,
                          'policy': policy.describe(), 'observer_stale_s': observer.stale_s}
+        if sop_constraints['tightened']:
+            print("SOP limited to this run's bench limits: " + ', '.join(
+                f"{name} {f['configured']:g} -> {f['effective']:g} (--{f['bench_limit_name'].replace('_', '-')})"
+                for name, f in sop_constraints['fields'].items() if f['tightened']) +
+                '. TORCS gets no more propulsion than this cell current/voltage window supplies.')
+        if charge_params is not None:
+            feedback_info.update(charge_sop={'config': str(charge_path), 'parameters': dataclasses.asdict(charge_params),
+                                              'runtime_constraints': charge_constraints,
+                                              'status': 'MOCK ONLY; unvalidated charge-side Rint SOP (regen headroom)'})
+            print(f'Charge-side SOP ON (mock only, unvalidated): charge <= {charge_params.maximum_charge_A:g} A, '
+                  f'terminal <= {charge_params.maximum_voltage_V:g} V with R0 {params.r0_ohm + params.r0_margin_ohm:g} ohm '
+                  f'and OCV margin {params.ocv_margin_V:g} V; TORCS regeneration (brake pedal and lift-off) is capped.')
         print(f"Initial SOC {100 * initial:.1f} % ({feedback_info['soc_init']['method']}, "
               f"{feedback_info['soc_init']['qualification']}; an estimate, not a measurement).")
         if continuation is not None:
@@ -1036,6 +1191,11 @@ def run(args):
             print(ctrl.stop())
         elif up == 'STATUS':
             print(ctrl.status())
+            if readback is not None:
+                r = readback.stats()
+                print(f"  BK8500 readback {r['rate_hz']:g} Hz: {r['ok']} ok, {r['errors']} errors, "
+                      f"{r['skipped_no_slot']} waits for a free slot, max query {r['max_query_s']} s"
+                      + ('' if r['enabled'] else f" | STOPPED: {r['disabled_reason']}"))
             r = rest.snapshot()
             print(f"  Rest: {'%.0f s' % r['rest_s'] if r['at_rest'] else 'no (' + str(r['last_break']) + ')'} "
                   f"(|I| <= {rest.policy.rest_current_A * 1000:.0f} mA)")
@@ -1084,6 +1244,26 @@ def run(args):
         elif args.device == 'mock' and up in ('PSU ON', 'PSU OFF'):
             bench.psu_on = up == 'PSU ON'
             print(f'(mock) PSU output {"ON" if bench.psu_on else "OFF"}')
+        elif args.device == 'mock' and up.startswith('MOCK TEMP'):
+            arg = up[len('MOCK TEMP'):].strip()
+            if arg == 'NAN':
+                bench.temp_C, bench.rtd_fault = math.nan, None
+            elif arg == 'FAULT':
+                bench.rtd_fault = 1
+            elif arg == 'OK':
+                bench.rtd_fault = None
+            else:
+                try:
+                    value = float(arg)
+                    if not math.isfinite(value):
+                        raise ValueError
+                    bench.temp_C = value
+                except ValueError:
+                    print('Usage: MOCK TEMP <C> | NAN | FAULT | OK (mock bench only)')
+                    return
+            ctrl._event('MOCK_TEMPERATURE', temp_C=None if math.isnan(bench.temp_C) else bench.temp_C,
+                        rtd_fault=bench.rtd_fault)
+            print(f'(mock) injected temperature {bench.temp_C} C, RTD fault {bench.rtd_fault} (simulation only)')
         elif args.device == 'mock' and up in ('CELL ON', 'CELL OFF'):
             bench.cell_connected = up == 'CELL ON'
             print(f'(mock) cell {"connected" if bench.cell_connected else "disconnected"}')
@@ -1116,6 +1296,8 @@ def run(args):
                 if now >= next_cmd:
                     ctrl.command_tick()        # fast path: e-load setpoint at command_hz
                     next_cmd = max(next_cmd + period, now)
+                if readback is not None:       # optional analysis readback, only in a free slot before next_cmd
+                    readback.poll(ctrl.state, next_cmd, ctrl.setpoint_A)
                 time.sleep(0.005)
             except KeyboardInterrupt:
                 interrupts += 1
@@ -1147,6 +1329,11 @@ def run(args):
                     receiver.close()
                 except Exception as exc:  # never block the e-load warning/cleanup below
                     shutdown_error(ctrl, stage, exc)
+            if readback is not None:
+                readback.finish()
+                stats = readback.stats()
+                print(f"BK8500 readback: {stats['ok']} readings, {stats['errors']} errors"
+                      + ('' if stats['enabled'] else f"; stopped: {stats['disabled_reason']}"))
             if ctrl.state not in ('DISARMED', 'OFF'):
                 print(f'WARNING: exiting in {ctrl.state}. The e-load keeps its last setpoint '
                       f'({ctrl.setpoint_A:.3f} A). Switch the PSU off, then the e-load input off by hand.')

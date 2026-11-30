@@ -1,0 +1,14 @@
+{
+  "label": "LITERATURE-BASED CANDIDATE — NOT VALIDATED ON EVE INR18650/35V",
+  "status": "literature_candidate_unvalidated",
+  "scope": "Mock/simulation only. The battery bench refuses this model with --device hardware.",
+  "data_file": "zatta2024_ecm_discharge.json",
+  "reference_temperature_C": 25.0,
+  "soc_rows_used": [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+  "statistic": "median over cells and SoC rows of R_eff(T, horizon) / R_eff(25 C, horizon)",
+  "horizon": "the SOP soc_budget_horizon_s of the bench SOP configuration (10 s in rint_sop_bench.json)",
+  "interpolation": "ln k linear in 1/T (Arrhenius form) between the tabulated temperatures; no extrapolation",
+  "cell_resistance_25C_ohm": 0.030,
+  "cell_resistance_basis": "ASSUMED, not measured. EVE INR18650/35V datasheet AC 1 kHz impedance <= 30 mOhm (an AC, ohmic-dominated value, not a DC resistance) times the comparable cells' R_eff(10 s, 25 C) / datasheet AC ratio of 1.00-1.11 (Zatta et al. 2024, P28A/P28B/P30B). The rest of the bench's measured 0.1 ohm (2026-11-25 dV/dI, cell + wiring + shunt + contacts) is treated as temperature-independent fixed resistance.",
+  "temperature_stale_s": 2.0
+}
