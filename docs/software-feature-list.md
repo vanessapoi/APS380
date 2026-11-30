@@ -30,7 +30,7 @@ re-run in this period.
 | 1 | Reduced-order EV powertrain in TORCS | Implemented, Experimental | Yes | Used in HIL runs |
 | 2 | Lift-off regenerative braking | Implemented | Yes | Yes (11/25) |
 | 3 | Brake-pedal regenerative braking (blended, profile v3) | Implemented | Yes | No (simulation and mock only) |
-| 4 | Reverse gear | **Missing** | – | – |
+| 4 | Reverse gear (D/R) | Implemented | Yes | No (simulation and keyboard mock only) |
 | 5 | TORCS live telemetry (UDP 50 Hz) and report | Implemented | Yes | Yes (11/25) |
 | 6 | Driver inputs (G29, keyboard, AI) | Implemented | Yes | G29 yes (11/25) |
 | 7 | TORCS HUD overlay (compact) | Implemented | Yes | Old HUD shown in 11/25 runs; compact HUD mock only |
@@ -132,15 +132,38 @@ re-run in this period.
     negative motor torque while `brake > 0.05`.
 - **Remaining:** a G29 drive and a hardware bench run.
 
-**4. Reverse gear — Missing**
-- Electric cars are forced to gear 1 every step (`simu.cpp`, "Forward-only experiment").
-  `auto reverse` is off for the human driver.
-- The telemetry has no gear field.
-- **Remaining:**
-  - Allow R only at low speed with the brake pressed.
-  - Keep auto-reverse off.
-  - Add gear to the telemetry.
-  - Add C++ tests and rebuild TORCS.
+**4. Reverse gear (D/R)**
+- **Purpose:** drive/reverse selection and low-speed reversing.
+  - Change only nearly stopped (< 0.5 m/s) with the brake pressed.
+  - 15 km/h reverse limit with the shared 1 m/s taper.
+  - 25 % reverse torque.
+  - Friction-only braking in reverse.
+- **Files:** `aps380_ev.h` (`selectEvGear`, reverse limits), `simu.cpp`, `engine.cpp`;
+  `configure_keyboard.py` (keys).
+- **Status:** Implemented. Details are in `docs/tesla-experiment.md`.
+- **Input:**
+  - Keyboard profile: `r` = reverse, `d` = drive (with the brake held); neutral unassigned.
+  - G29: not mapped yet. In the saved G29 profile the driver section sets `reverse gear` to
+    `-`, which binds the `-` key, not a wheel button. See the G29 checklist in
+    `docs/keyboard-driving.md`.
+- **Tests:**
+  - `ev_kernel_test.cpp`: 30 reverse checks.
+  - `test_keyboard_profile.py`.
+  - TORCS:
+    - AI course byte-identical to before;
+    - scripted scenario stop → R → reverse at 14.75 km/h → stop → D → forward;
+    - high-speed and no-brake requests rejected;
+    - reverse with a 0.5 propulsion fraction;
+    - keyboard mock drive with `r`/`d`.
+- **Limitations:**
+  - No gear field in the telemetry (the GUI shows gear NOT AVAILABLE). Reverse can be inferred
+    while moving: motor speed > 0 with longitudinal speed < 0.
+  - 15 km/h is a propulsion limit, not a speed hold: on a downhill slope gravity can carry the car
+    above 15 km/h in reverse (no automatic brake; the forward top-speed limit behaves the same).
+  - TORCS race rules may flag reversing on track (a STOP&GO penalty message was seen in
+    Practice).
+  - The HUD labels positive motor power as DRIVE in either direction.
+- **Remaining:** G29 button mapping and a hardware run.
 
 **5. TORCS live telemetry and report**
 - **Purpose:** native UDP telemetry at 50 Hz to Python (`LiveReceiver`). It is logged to

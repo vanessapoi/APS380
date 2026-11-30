@@ -129,6 +129,10 @@ SimEngineConfig(tCar *car)
 		// Set explicitly: the car struct is calloc'ed, so EvParameters member defaults never run here.
 		p.brakeRegenZeroSpeed = GfParmGetNum(hdle, "Electric Powertrain", "brake regen zero speed mps", NULL, 1.0f);
 		p.brakeRegenFullSpeed = GfParmGetNum(hdle, "Electric Powertrain", "brake regen full speed mps", NULL, 2.0f);
+		// Reverse gear: 15 km/h and 25 % of the forward torque by default (modelling values, not
+		// Tesla specifications); 0 for either disables reverse. Set explicitly (calloc'ed struct).
+		p.reverseMaxSpeed = GfParmGetNum(hdle, "Electric Powertrain", "reverse max speed mps", NULL, (tdble)(15.0/3.6));
+		p.reverseTorqueFraction = GfParmGetNum(hdle, "Electric Powertrain", "reverse torque fraction", NULL, .25f);
 		engine.evBrakeRegenTorque = 0.0;
 		engine.evEnergyWh = p.capacityWh * GfParmGetNum(hdle, "Electric Powertrain", "initial SOC", NULL, .8);
 		engine.evLastLogTime = -1.0;

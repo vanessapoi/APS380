@@ -444,6 +444,140 @@ static int brakeRegenChecks(const aps380::EvParameters &legacy)
     return failures ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Reverse gear (drive/reverse selection, reverse torque cap and speed limit).
+//
+// TORCS reverse uses the gearbox ratio -1 (overall -9), so the motor speed omega = axle x ratio is
+// positive while the car moves backwards and a positive motor torque pushes the car backwards. The
+// closed-loop model below therefore uses backward speed and motor-frame torque directly.
+struct ReverseCruise { int transitions; double maxSpeed, endSpeed, minTorque, maxTorqueStep; };
+
+static ReverseCruise reverseCruise(const aps380::EvParameters &p, double seconds)
+{
+    const double dt = .002, mass = 1686.0, radPerMps = 9.0/.3343;
+    double v = 0.0, energy = 40000.0, previous = -1.0;
+    bool previousOn = false;
+    ReverseCruise r = {0, 0, 0, 1e9, 0};
+    const int steps = (int)(seconds/dt), settle = steps/2;
+    for (int k = 0; k < steps; ++k) {
+        const auto s = aps380::electricStep(p, energy, v*radPerMps, v, 1.0, dt, true, 0, 1, 0, true);
+        energy = s.energyWh;
+        const double road = .5*1.2*.23*2.22*v*v + .012*mass*9.81;
+        v += (s.torque*radPerMps - road)/mass*dt;
+        const bool on = s.torque > 1e-9;
+        if (k >= settle) {
+            if (k > settle && on != previousOn) ++r.transitions;
+            r.maxSpeed = (std::max)(r.maxSpeed, v);
+            r.minTorque = (std::min)(r.minTorque, s.torque);
+            if (previous >= 0) r.maxTorqueStep = (std::max)(r.maxTorqueStep, std::fabs(s.torque - previous));
+            previous = s.torque;
+        }
+        previousOn = on;
+    }
+    r.endSpeed = v;
+    return r;
+}
+
+static int reverseChecks(const aps380::EvParameters &legacy)
+{
+    const int checksBefore = checks, failedBefore = failures;
+    check(!aps380::reverseAvailable(legacy), "struct default: reverse disabled");
+    aps380::EvParameters p = legacy;                      // simulator defaults (engine.cpp)
+    p.maxSpeedTaper = 1.0;
+    p.reverseMaxSpeed = 15.0/3.6;
+    p.reverseTorqueFraction = .25;
+    p.brakeRegenMaxTorque = 100;
+    p.brakeRegenSocTaperStart = .9;
+    p.brakeRegenSocTaperEnd = .98;
+
+    // 1) Gear selection: D <-> R only nearly stopped with the brake on; explicit reverse request.
+    using aps380::selectEvGear;
+    check(selectEvGear(legacy, 1, -1, 0, 1) == 1 && selectEvGear(legacy, -1, -1, 0, 1) == 1,
+          "reverse disabled: always drive");
+    check(selectEvGear(p, 0, 0, 0, 0) == 1 && selectEvGear(p, 0, -1, 0, 1) == 1, "start or neutral: drive");
+    check(selectEvGear(p, 1, -1, 0, .5) == -1, "D -> R: stopped, brake, reverse request");
+    check(selectEvGear(p, 1, -1, -.4, .5) == -1 && selectEvGear(p, 1, -1, .49, .06) == -1,
+          "D -> R: below 0.5 m/s either way, brake above 0.05");
+    check(selectEvGear(p, 1, -1, .5, 1) == 1 && selectEvGear(p, 1, -1, -.5, 1) == 1, "D -> R rejected at 0.5 m/s");
+    check(selectEvGear(p, 1, -1, 0, .05) == 1 && selectEvGear(p, 1, -1, 0, 0) == 1, "D -> R rejected without brake");
+    check(selectEvGear(p, 1, -1, 27.8, 1) == 1 && selectEvGear(p, 1, -1, 13.9, 1) == 1,
+          "high-speed reverse request ignored (50 and 100 km/h)");
+    check(selectEvGear(p, 1, 0, 0, 1) == 1 && selectEvGear(p, 1, 2, 0, 1) == 1 && selectEvGear(p, 1, 1, 0, 1) == 1,
+          "down-shift/neutral (0) or up-shift is not a reverse request");
+    check(selectEvGear(p, -1, -1, 0, 1) == -1 && selectEvGear(p, -1, -1, -3, 0) == -1, "R held while requested");
+    check(selectEvGear(p, -1, 1, 0, .5) == 1 && selectEvGear(p, -1, 0, 0, .5) == 1, "R -> D: drive key or up-shift");
+    check(selectEvGear(p, -1, 1, -1.0, 1) == -1 && selectEvGear(p, -1, 1, 0, 0) == -1,
+          "R -> D rejected while moving or without brake");
+    // A held key (request repeated every step) gives exactly one change.
+    int gear = 1, changes = 0;
+    for (int k = 0; k < 500; ++k) {
+        const int next = selectEvGear(p, gear, -1, 0, 1);
+        changes += next != gear;
+        gear = next;
+    }
+    check(gear == -1 && changes == 1, "held reverse request: one change, no toggling");
+
+    // 2) Forward unchanged by the reverse parameters (and by the explicit reverse=false argument).
+    bool forwardSame = true;
+    for (double omega : {0.0, 100.0, 500.0, 1700.0})
+        for (double thr : {0.0, .3, 1.0})
+            for (double brake : {0.0, .6}) {
+                const double speed = omega/26.9, req = brake*100.5;
+                const auto a = aps380::electricStep(p, 40000, omega, speed, thr, .002, true, brake, 1, req, false);
+                const auto b = aps380::electricStep(p, 40000, omega, speed, thr, .002, true, brake, 1, req);
+                aps380::EvParameters noReverse = p;
+                noReverse.reverseMaxSpeed = noReverse.reverseTorqueFraction = 0;
+                const auto c = aps380::electricStep(noReverse, 40000, omega, speed, thr, .002, true, brake, 1, req);
+                forwardSame = forwardSame && a.torque == b.torque && a.packPower == b.packPower &&
+                              b.torque == c.torque && b.packPower == c.packPower && b.brakeRegenTorque == c.brakeRegenTorque;
+            }
+    check(forwardSame, "forward driving identical with reverse parameters set");
+
+    // 3) Reverse propulsion: 25 % torque cap, power and energy signs.
+    auto rev = [&](double omega, double speed, double thr, double brake = 0, double fraction = 1, double req = 0) {
+        return aps380::electricStep(p, 40000, omega, speed, thr, .002, true, brake, fraction, req, true);
+    };
+    const auto launch = rev(0, 0, 1);
+    check(near(launch.torque, 404*.25), "reverse launch torque = 25 % of 404 Nm");
+    check(near(aps380::electricStep(p, 40000, 0, 0, 1, .002, true).torque, 404), "forward launch still 404 Nm");
+    const auto back = rev(80, 2.97, 1);                    // moving backwards, motor frame omega > 0
+    check(near(back.torque, 101) && back.shaftPower > 0 && near(back.shaftPower, 101*80),
+          "reverse drive: positive torque x omega = positive shaft power");
+    check(near(back.packPower, back.shaftPower/.92 + 300, 1e-9) && near((40000-back.energyWh)*3600/.002, back.packPower, 1e-3),
+          "reverse drive: pack power = shaft / efficiency + aux, battery discharges");
+    check(near(rev(80, 2.97, .5).torque, 101*(.5-.05)/.95, 1e-9), "reverse pedal scaling");
+    // 4) Reverse speed limit with the shared taper band (1 m/s): full to 3.17, half at 3.67, 0 at 4.17 m/s.
+    const double vmax = 15.0/3.6;
+    check(near(rev(80, vmax-1.0, 1).torque, 101, 1e-9), "reverse taper band start: full torque");
+    check(near(rev(80, vmax-.5, 1).torque, 50.5, 1e-9), "reverse taper band middle: half");
+    check(rev(80, vmax, 1).torque == 0 && rev(80, vmax+.5, 1).torque == 0, "reverse hard cut at 15 km/h kept");
+    aps380::EvParameters hardCut = p;
+    hardCut.maxSpeedTaper = 0;
+    const auto chatter = reverseCruise(hardCut, 20);
+    const auto smooth = reverseCruise(p, 20);
+    std::printf("reverse cruise, hard cut: %d on/off transitions, max %.3f km/h | 1 m/s taper: %d transitions, "
+                "end %.3f km/h, max %.3f km/h, max torque step %.4f Nm\n", chatter.transitions, chatter.maxSpeed*3.6,
+                smooth.transitions, smooth.endSpeed*3.6, smooth.maxSpeed*3.6, smooth.maxTorqueStep);
+    check(chatter.transitions > 100, "reverse hard cut alone would chatter");
+    check(smooth.transitions == 0 && smooth.maxSpeed < vmax && smooth.endSpeed > vmax-1.0 && smooth.maxTorqueStep < .05,
+          "reverse taper: settles below 15 km/h without on/off switching");
+    // 5) Limits combine: SOP fraction scales the (reverse-capped, tapered) torque; 0 blocks it.
+    check(near(rev(80, 2.97, 1, 0, .4).torque, 101*.4, 1e-9) && rev(80, 2.97, 1, 0, 0).torque == 0,
+          "propulsion fraction applies after the reverse cap");
+    check(near(rev(80, vmax-.5, 1, 0, .4).torque, 101*.5*.4, 1e-9), "order: cap x pedal x taper x fraction");
+    // 6) Braking in reverse: lift-off regenerates (opposes backward motion), no brake regeneration.
+    const auto lift = rev(100, 3.7, 0);
+    check(near(lift.torque, -100) && lift.shaftPower < 0 && lift.packPower < 0 && lift.energyWh > 40000,
+          "reverse lift-off: negative motor torque, energy recovered");
+    const auto braking = rev(100, 3.7, 0, .6, 1, .6*100.5);
+    check(braking.brakeRegenTorque == 0 && braking.torque == lift.torque,
+          "reverse brake pedal: friction only (no brake regeneration)");
+    check(rev(100, 3.7, .05, .6, 1, 60).torque == 0, "reverse brake at neutral accelerator: no motor torque");
+    check(rev(80, 2.97, 1, .6).torque == 0, "brake pedal blocks reverse propulsion");
+    std::printf("%d reverse gear checks, %d failed\n", checks - checksBefore, failures - failedBefore);
+    return failures ? 1 : 0;
+}
+
 int main()
 {
     const aps380::EvParameters p = {404, 202000, 60000, 100, .92, .85, 300, 50000, 355, 62.5, .05};
@@ -488,5 +622,6 @@ int main()
     assert(lowRpmEmpty.shaftPower == 0 && lowRpmEmpty.packPower <= 3.60001);
     std::cout << "18 EV kernel checks passed\n";
     const int taper = taperChecks(p);
-    return brakeRegenChecks(p) | taper;
+    const int brakeRegen = brakeRegenChecks(p);
+    return reverseChecks(p) | brakeRegen | taper;
 }

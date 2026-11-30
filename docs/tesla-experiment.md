@@ -44,9 +44,35 @@ The EV branch is opt-in via `Electric Powertrain/enabled=yes`; existing
 combustion cars retain the original engine path. The experimental EV uses:
 
 - A torque/power-limited electric motor, with no combustion idle or fuel burn.
-- One permanently coupled forward gear; reverse selection is disabled for
-  this experiment. The generic simulator retains a 0.001 kg fuel sentinel,
-  compensated in configured base mass, for compatibility with its race logic.
+- One permanently coupled forward gear (D) and a reverse gear (R); there is no
+  neutral. The generic simulator retains a 0.001 kg fuel sentinel, compensated
+  in configured base mass, for compatibility with its race logic.
+  - **Selection:** each step, `selectEvGear` turns the driver's gear command into D or R.
+    - D → R needs an explicit reverse request (gear ≤ −1). A sequential down-shift or a
+      neutral request does not count.
+    - R → D accepts any request ≥ 0.
+    - Either change happens only with |longitudinal speed| < 0.5 m/s and the brake pedal
+      above 0.05. Otherwise the request is ignored and the gear is kept.
+    - A held request changes the gear once.
+  - **Mechanics:** reverse uses the TORCS gearbox ratio −1 (overall −9). The motor speed is
+    therefore positive while the car moves backwards, and the EV kernel's motor-frame rules
+    (propulsion, lift-off, propulsion limiter, energy) apply unchanged. Backward drive
+    discharges the pack; reverse lift-off recovers energy.
+  - **Reverse limits** (modelling values, not Tesla specifications):
+    - `reverse max speed mps`: default 15 km/h, with the same 1 m/s taper as the forward top
+      speed, so it settles near 14.7 km/h without on/off switching on flat ground.
+    - `reverse torque fraction`: default 25 % of the forward torque, i.e. 101 Nm.
+    - 0 for either disables reverse.
+    - The 15 km/h value is a **propulsion** speed limit: above it the motor gives no reverse
+      drive torque, but nothing brakes the car. On a downhill slope gravity can therefore
+      carry the car above 15 km/h in reverse (18.3 km/h was seen in a keyboard trial). The
+      forward top-speed limit behaves the same way. No automatic speed-holding brake is
+      implemented; the driver brakes.
+    - Limit order: torque cap × pedal × taper × propulsion fraction (SOP limiter) × energy limit.
+  - **Brake pedal in reverse:** friction only (no brake regeneration).
+  - **Defaults and profiles:** the defaults apply without XML keys, so profiles v2/v3 are
+    unchanged. A drive that never requests reverse (the AI course) is byte-identical to before.
+  - **Telemetry:** no gear field. TORCS shows R on its own gear indicator.
 - Lift-off regeneration, fading below 2 m/s, with a shaft power cap. This is an
   explicit simplified control law, not Tesla's actual firmware or a claim to
   reproduce its pedal calibration.

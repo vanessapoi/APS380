@@ -372,8 +372,11 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 		SimSteerUpdate(car);
 		CHECK(car);
 		if (car->engine.electric && !(s->_raceState & RM_RACE_PRESTART)) {
-			// Forward-only experiment: no simulated clutch or multi-gear shifts.
-			car->ctrl->gear = 1;
+			// Single-speed EV: drive (1) or reverse (-1) only, no clutch or multi-gear shifts. The
+			// driver's gear command is a request; D<->R happens only nearly stopped with the brake on
+			// (selectEvGear). SimGearboxUpdate then engages the selected ratio (reverse: -1 x 9).
+			car->ctrl->gear = aps380::selectEvGear(car->engine.ev, car->transmission.gearbox.gear, car->ctrl->gear,
+				car->DynGC.vel.x, car->ctrl->brakeCmd);
 			car->ctrl->clutchCmd = 0.0;
 			car->transmission.clutch.transferValue = 1.0;
 		}
@@ -394,7 +397,7 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 					car->transmission.curOverallRatio);
 			aps380::EvStep step = aps380::electricStep(e.ev, e.evEnergyWh, e.rads,
 				fabs(car->DynGC.vel.x), car->ctrl->accelCmd, active ? SimDeltaTime : 0.0, engaged, car->ctrl->brakeCmd,
-                aps380_live::propulsionLimit(ncar), brakeRegenRequest);
+                aps380_live::propulsionLimit(ncar), brakeRegenRequest, car->transmission.gearbox.gear < 0);
 			e.evBrakeRegenTorque = step.brakeRegenTorque;
 			e.Tq = (tdble)step.torque;
 			e.evPackPower = step.packPower;

@@ -55,6 +55,10 @@ class KeyboardProfileTests(unittest.TestCase):
             self.assertEqual(driver.find("attnum[@name='steer sensitivity']").get('val'),'0.81')
             self.assertEqual(driver.find("attnum[@name='aps380 throttle rise per s']").get('val'),'0.4')
             self.assertEqual(driver.find("attnum[@name='aps380 brake fall per s']").get('val'),'2.4')
+            # Drive/reverse keys; neutral unassigned so the '-' (slow time) key requests no gear.
+            self.assertEqual(driver.find("attstr[@name='reverse gear']").get('val'),'r')
+            self.assertEqual(driver.find("attstr[@name='1st gear']").get('val'),'d')
+            self.assertEqual(driver.find("attstr[@name='neutral gear']").get('val'),'')
             # Reconfiguration changes only the copied keyboard preferences.
             rates['throttle_rise_per_s']=.2;config.write_text(json.dumps(rates))
             prepare_keyboard(config,destination,source,runtime)

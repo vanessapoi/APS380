@@ -25,7 +25,33 @@ struct EvParameters {
     // TORCS, friction loses effect near standstill (the brake torque is clamped when wheel spin
     // stops) while motor torque does not; replacing friction there would add braking.
     double brakeRegenZeroSpeed = 1.0, brakeRegenFullSpeed = 2.0;
+    // Reverse gear (modelling values, not Tesla specifications). Reverse uses its own hard speed
+    // cut with the same maxSpeedTaper band, and a propulsion torque cap of
+    // reverseTorqueFraction x maxTorque. 0 for either disables reverse.
+    double reverseMaxSpeed = 0.0, reverseTorqueFraction = 0.0;
 };
+
+inline bool reverseAvailable(const EvParameters &p)
+{
+    return p.reverseMaxSpeed > 0.0 && p.reverseTorqueFraction > 0.0;
+}
+
+// Drive/reverse selection for the single-speed EV (no neutral). current is the engaged gear,
+// requested the driver's gear command. Leaving drive needs an explicit reverse request (<= -1):
+// a sequential down-shift (1 -> 0) or a neutral request is not a reverse request. Leaving reverse
+// accepts any request >= 0 (drive key or up-shift). Either change only happens nearly stopped
+// (|longitudinal speed| < switchSpeed) with the brake pedal pressed; otherwise the request is
+// ignored and the current gear is kept. Anything but an engaged reverse becomes drive.
+inline int selectEvGear(const EvParameters &p, int current, int requested, double longitudinalSpeed,
+                        double brake, double switchSpeed = 0.5, double minBrake = 0.05)
+{
+    if (current != -1 && current != 1) return 1;
+    if (!reverseAvailable(p)) return 1;
+    const bool allowed = std::fabs(longitudinalSpeed) < switchSpeed && brake > minBrake;
+    if (current == 1 && requested <= -1 && allowed) return -1;
+    if (current == -1 && requested >= 0 && allowed) return 1;
+    return current;
+}
 // brakeRegenTorque: the extra brake-pedal regeneration actually applied (motor Nm, >= 0), after
 // every limit. Friction compensation must use this value, never the request.
 struct EvStep { double torque, shaftPower, packPower, energyWh, brakeRegenTorque; };
@@ -69,17 +95,23 @@ inline double rearPressureAfterBrakeRegen(double pressure, double appliedBrakeRe
 inline EvStep electricStep(const EvParameters &p, double energyWh,
                           double omega, double speed, double throttle,
                           double dt, bool engaged, double brake = 0.0,
-                          double propulsionFraction = 1.0, double brakeRegenRequestNm = 0.0)
+                          double propulsionFraction = 1.0, double brakeRegenRequestNm = 0.0,
+                          bool reverse = false)
 {
+    // In reverse the gearbox ratio is negative, so omega is positive while the car moves backwards:
+    // the motor-frame rules below (propulsion, lift-off, limiter, energy) apply unchanged. Reverse
+    // only changes the propulsion torque cap and the speed limit, and disables brake regeneration.
     const double w = std::fabs(omega);
     double torque = 0.0;
-    const double available = (std::min)(p.maxTorque, p.maxPower / (std::max)(w, 1.0));
-    if (engaged && energyWh > 0.0 && throttle > p.neutralPedal && brake <= 0.05 && speed < p.maxSpeed) {
+    const double torqueCap = reverse ? p.maxTorque * p.reverseTorqueFraction : p.maxTorque;
+    const double maxSpeed = reverse ? p.reverseMaxSpeed : p.maxSpeed;
+    const double available = (std::min)(torqueCap, p.maxPower / (std::max)(w, 1.0));
+    if (engaged && energyWh > 0.0 && throttle > p.neutralPedal && brake <= 0.05 && speed < maxSpeed) {
         torque = available * (throttle-p.neutralPedal)/(1.0-p.neutralPedal);
         // Top-speed taper: full torque up to maxSpeed - maxSpeedTaper, then linear to 0 at maxSpeed
         // (the hard cut above still applies). Shaft and pack power follow from this torque.
         if (p.maxSpeedTaper > 0.0)
-            torque *= (std::min)(1.0, (p.maxSpeed - speed) / p.maxSpeedTaper);
+            torque *= (std::min)(1.0, (maxSpeed - speed) / p.maxSpeedTaper);
         // Opt-in external availability scales propulsion, not pedal inputs or
         // negative shaft work when rolling backwards. Regeneration is unchanged.
         if (omega >= 0.0)
@@ -103,7 +135,7 @@ inline EvStep electricStep(const EvParameters &p, double energyWh,
     // lift-off: motor torque rating, the regen shaft power cap and the pack energy headroom.
     double brakeRegen = 0.0;
     const double liftOff = -torque;
-    if (engaged && p.brakeRegenMaxTorque > 0.0 && brake > 0.05 && brakeRegenRequestNm > 0.0 &&
+    if (engaged && !reverse && p.brakeRegenMaxTorque > 0.0 && brake > 0.05 && brakeRegenRequestNm > 0.0 &&
         omega > 0.0 && speed > 0.0 && energyWh < p.capacityWh && liftOff >= 0.0) {
         double extra = (std::min)(brakeRegenRequestNm, p.brakeRegenMaxTorque)
             * brakeRegenSpeedFactor(p, speed) * brakeRegenSocFactor(p, energyWh / p.capacityWh);

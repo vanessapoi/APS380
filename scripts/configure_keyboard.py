@@ -10,6 +10,9 @@ from configure_tesla import ROOT, RUNTIME, configure, section, attribute, write
 KEYBOARD_PROFILE = ROOT/'.local/tesla-keyboard-profile'
 G29_PROFILE = ROOT/'.local/tesla-profile'
 KEYBOARD_CONFIG = ROOT/'aps380_torcs_starter/profiles/keyboard_driving.json'
+# Free in TORCS (race/graphics hotkeys use - + . p c space * 0-5 9 < > [ ] m, F-keys, Home/End,
+# PgUp/PgDn) and in this profile (arrows, 'a' ABS, 'z' ASR).
+KEYBOARD_REVERSE_KEY, KEYBOARD_DRIVE_KEY = 'r', 'd'
 KEYBOARD_CONFIGS = {'5s': KEYBOARD_CONFIG,
                     '3s': KEYBOARD_CONFIG.with_name('keyboard_driving_3s.json'),
                     '8s': KEYBOARD_CONFIG.with_name('keyboard_driving_8s.json')}
@@ -46,6 +49,12 @@ def prepare_keyboard(config=KEYBOARD_CONFIG, destination=KEYBOARD_PROFILE,
     for name, value in (('throttle', 'Up Arrow'), ('brake', 'Down Arrow'),
                         ('left steer', 'Left Arrow'), ('right steer', 'Right Arrow'),
                         ('clutch', ''), ('up shift', ''), ('down shift', ''),
+                        # Drive/reverse for the single-speed EV: 'r' requests reverse, 'd' drive.
+                        # The simulator changes gear only nearly stopped with the brake pressed.
+                        # Neutral is not modelled; '' unassigns it (a '-' value would bind the '-'
+                        # key, which TORCS also uses for "slow time").
+                        ('reverse gear', KEYBOARD_REVERSE_KEY), ('1st gear', KEYBOARD_DRIVE_KEY),
+                        ('neutral gear', ''),
                         ('aps380 keyboard pedal ramp', 'yes')):
         attribute(driver, name, value)
     for name, value in rates.items():

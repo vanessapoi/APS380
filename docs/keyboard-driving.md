@@ -13,6 +13,11 @@ This builds the changed human driver and existing simulator components, prepares
 `.local/tesla-keyboard-profile`, and opens graphical TORCS. Start **Race > Practice
 > New Race**, using the prepared Tesla human driver. Up/Down arrows operate
 throttle/brake; Left/Right arrows retain the existing keyboard steering algorithm.
+To reverse: stop, hold the brake (Down) and press `r`; to drive forward again, stop,
+hold the brake and press `d`. Gear changes are ignored while moving (≥ 0.5 m/s) or
+without the brake. Reverse is limited to 15 km/h and 25 % of the forward torque. TORCS
+shows R/1 on its gear indicator. The keys are written to the prepared keyboard profile
+only; the G29 profile is not changed.
 The automatic transmission, ABS and ASR remain as configured by the Tesla setup.
 They can affect the final applied pedal values after the input ramp.
 
@@ -52,6 +57,56 @@ Keyboard preparation reads a copy of the existing Tesla profile and writes its
 own directory only. The default `%LOCALAPPDATA%\torcs` settings are also untouched.
 Do not recalibrate the wheel in the keyboard profile expecting those changes to
 update G29: these are independent copies. Do not run two simulators at once.
+
+### G29 drive/reverse: checklist for the hardware session (not yet verified)
+
+The simulator accepts a gear change only nearly stopped (< 0.5 m/s) with the brake
+pressed:
+- D → R needs an explicit **reverse gear** command. A down-shift does not select R.
+- R → D accepts the **1st gear** command or an up-shift.
+
+**What the saved G29 profile (`.local/tesla-profile`) maps today** (read-only review,
+2026-11-29):
+- **How TORCS resolves a command:** its built-in default, then the `mouse` section, then the
+  driver section `Preferences/Drivers/1`. The `joystick` section's BTN1/BTN2/BTN4 entries
+  are not used for commands.
+- **up shift = `BTN5-0`, down shift = `BTN6-0`** (driver section). That these are the
+  paddles is not confirmed.
+- **reverse gear = `-` and neutral gear = `-`.** These bind the keyboard `-` key, which
+  TORCS also uses for "slow time".
+  - Pressing `-` requests reverse and then neutral in the same step. The final request is
+    neutral, so it is ignored in D. In R it returns to D when stopped with the brake.
+- **1st gear:** unassigned.
+- **Result:** the G29 cannot select R yet. Only the up-shift paddle works, and only to
+  leave R.
+
+**Minimal setup, done by the team** in TORCS *Configure Players* for the Tesla
+player, with the G29 launcher profile:
+1. Assign **Reverse Gear** to one free wheel button. Do not use the shift paddles or a
+   button already used.
+2. Optionally assign **1st Gear** to another free button. The up-shift paddle also returns
+   to D.
+3. Set **Neutral Gear** to none, so the `-` key no longer requests a gear.
+4. Keep *release gear button goes neutral* off (currently `no`). If it is on, releasing the
+   reverse button requests neutral, which returns to D.
+5. `scripts/configure_tesla.py` rewrites transmission, auto-reverse, ABS and ASR only, so
+   these button assignments survive re-running it.
+
+**Test procedure:**
+1. Note which physical button TORCS shows for each command; do not assume button numbers.
+2. **D → R:** stopped, brake pressed, press reverse. TORCS shows `R` on the gear indicator.
+3. Rejections:
+   - reverse without the brake: stays D;
+   - reverse at about 20 km/h with the brake: stays D;
+   - a held button changes the gear once only.
+4. **Reverse driving:** accelerate. Expect at most about 15 km/h on flat ground and gentle
+   torque (25 %).
+   - Release the accelerator: lift-off regeneration slows the car.
+   - Brake: friction only, the car stops.
+5. **R → D:** stopped, brake pressed, press 1st gear (or the up-shift paddle). The indicator
+   shows `1`.
+6. Check that the paddles still do nothing harmful in D (a down-shift must not select R).
+7. Record the button assignments and any unexpected gear change in the session notes.
 
 ## Adjust one configuration file
 
