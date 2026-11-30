@@ -69,6 +69,8 @@ Legend:
 | Live data layer for a dashboard (`bench_live.py`) | Completed (mock log producer + chunked replay of the 2026-11-25 logs) | Follows the three run logs read-only from a separate process; not yet used beside a live hardware run. See "Live data layer" |
 | Offline run analysis (`analyze_bench_run.py`) | Completed (unit tests + offline run on the 2026-11-25 logs) | CSV, `summary.json`, `report.md` and PNG per run; every metric labelled measured / commanded / simulated / computed / estimate / not available |
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
+| Unified battery SOC (`--unified-soc`) and one scaling (`--power-ratio`) | Experimental (unit tests + TORCS AI with the MOCK bench only) | Opt-in. Not used with the real cell: unified SOC and current tracking are validated with mock hardware only; higher-current behaviour is not validated on a real cell. See "Unified battery SOC and one pack-to-cell scaling" |
+| Three-page dashboard (`--layout 3page`) | Completed (Tk/model tests, 2026-11-25 replay, mock bench) | Not yet used beside a live hardware run; the two-page layout stays the default |
 
 ### Mock vs hardware evidence
 
@@ -748,6 +750,68 @@ after the last record, so the copy ends as ENDED like the bench.
 **Not yet checked:** beside a live hardware run (real ESP32 timing, BK8500), on the lab PC's display
 scale, and with TORCS + bench + dashboard on one PC at the same time.
 
+## Unified battery SOC and one pack-to-cell scaling
+
+Opt-in (`--unified-soc`, `--power-ratio`); without them the bench behaves as on 2026-11-25.
+
+**One scaling** (`bench/battery/power_scaling.py`, `--power-ratio r`). It replaces experiment scale
+0.06 × `--demand-gain` with one ratio, applied once by the TORCS receiver (bench gain 1):
+
+```
+r      = P_cell / (P_pack · E_cell / E_pack)      fraction of the energy-equivalent load
+k_eff  = r · E_cell / E_pack                      cell W per Tesla pack W
+I_req  = −P_pack · k_eff / V_nom                  cell current request (+ = charging)
+E_virt = E_pack / r                               Tesla battery energy one cell represents
+```
+
+- E_cell = 3.65 V × 3.5 Ah = 12.775 Wh, E_pack = 50 kWh. r = 0.27 gives k_eff = 6.90×10⁻⁵ and
+  E_virt = 185 kWh, the same currents as 0.06 × 4.5: 220 kW → −4.16 A, 100 kW → −1.89 A,
+  −51 kW regeneration → +0.96 A.
+- r = 0.27 is the largest ratio within the approved envelope: maximum regeneration stays below the
+  +1 A charge limit set by the 1 A PSU, full propulsion stays below 5 A, and the cell SOP at the 5 A
+  ceiling still allows full Tesla power at mid and high SOC.
+- The receiver's cell bounds become the bench stage limits, so the telemetry `cell_current_command_A`
+  and the HUD frame use the same ratio and limits as the bench (before, they used 0.06 and −2/+1 A
+  while the bench used × 4.5 and −5/+1 A). E-load saturation and slew are still applied by the bench
+  only; the dashboard shows them in the current chain.
+- The Tesla vehicle model is unchanged (mass, drag, motor, pack power). Only the battery energy is
+  scaled: one cell SOC point is E_virt / 100 = 1.85 kWh of Tesla energy, so the range reads about
+  3.7 times longer than a 50 kWh pack. Because the request uses the nominal voltage, the cell's
+  Coulomb-counted SOC is proportional to the Tesla pack energy (2026-11-25 15:13: predicted −7.2 %p,
+  measured −7.5 %p).
+
+**Unified SOC** (`--unified-soc`, needs `--propulsion-feedback` and `--power-ratio`): the measured cell
+CC-SOC is the single source of truth for the vehicle battery.
+- Each feedback packet is `APS380POWER2` and carries the observer SOC; TORCS runs with
+  `APS380_CELL_SOC=1` and uses the latest valid SOC for the propulsion energy gate, regeneration
+  headroom, the brake-regen SOC taper and its own battery SOC (`docs/vehicle-power-limiting.md`).
+- TORCS never integrates the cell (no double counting); it echoes the SOC it used (`battery_soc`),
+  recorded as `vehicle_limit_battery_soc`, with `battery_state_source` = `cell`.
+- SOP → propulsion fraction → motor torque is unchanged; with r = 0.27 the fraction falls below 1 at
+  about 32 % SOC (0.84 at 20 %, 0.73 at 15 %, 0 at the 12 % reserve).
+- Stale or invalid feedback: unchanged (`FAULT_STALE` after 0.5 s, `FAULT_INVALID`, `RESET POWER`).
+  TORCS keeps the last valid SOC; propulsion is zero while latched.
+- Not covered: no charge-side SOP (lift-off regeneration is not SOC-tapered; start below about 90 %),
+  temperature is assumed, R0/OCV are unvalidated assumptions.
+
+**Checked in TORCS (AI driver + MOCK bench, 2026-11-30; no real cell):** TORCS `soc` = echo = observer SOC
+(difference ≤ 3×10⁻⁶) at initial SOC 0.80 / 0.15 / 0.95 / 0.50; propulsion fraction 0.73 at SOC 0.15 with
+motor torque = available × pedal × fraction (relative error < 10⁻⁶) and 0→30 km/h in 10.8 s instead of
+7.5 s; `FAULT_STALE` after `STOP` with the SOC held. Friction stop (brake 0.35, accelerator neutral):
+motor regeneration −35.17 Nm at cell SOC 0.50 and −14.26 Nm at 0.95 (taper 0.405 → 14.25 Nm expected),
+same stop time (4.08 s, friction makes up the difference). With the options off, the 11/25 path
+(`--demand-gain 4.5`, independent pack model) runs unchanged.
+
+**Not validated on hardware; unresolved safety issues remain.** This feature does not change any
+protection and is not a hardware-validated or unrestricted-use mode:
+- Unified SOC and current tracking have been validated with mock hardware only (MockBench cell, TORCS AI).
+- Higher-current behaviour (about −4 A at full propulsion) has not been validated on a real cell with
+  this feature.
+- The e-load may retain its last setting after ESP32 communication loss (limitation 3 above, not fixed).
+- Temperature protection is disabled (limitation 1 above): an operator must watch the cell temperature.
+- The approved limits are unchanged (discharge 5 A, charge 1 A, e-load 6 A, PSU 1 A CC); nothing here
+  prepares or enables a 10 A test.
+
 ## Run-to-run SOC continuity
 
 A final driving test spans several bench runs. The Coulomb-counted SOC only continues across
@@ -871,6 +935,22 @@ The command used on 2026-11-25 was:
 `--initial-ocv-V 3.70` was reused for every run that day, which reset the SOC each time (see
 "Run-to-run SOC continuity"). For later runs on the same cell, replace it with
 `--continue-from <previous run folder>`.
+
+With the unified battery SOC and the single scaling (same currents as `--demand-gain 4.5`; see
+"Unified battery SOC and one pack-to-cell scaling"). This combination has not been run with the real
+cell yet; run it only under supervision, with the limitations above still in force:
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/battery_bench.py --device hardware `
+  --esp32-port COM11 --eload-port COM10 --eload-baud 38400 --command-hz 20 `
+  --demand torcs --torcs g29 --power-ratio 0.27 `
+  --discharge-max-A 5 --charge-max-A 1 --eload-max-A 6 `
+  --propulsion-feedback --unified-soc --initial-ocv-V <rested voltage> `
+  --confirm-psu-1A-vlimit --confirm-fuse-and-operator
+```
+
+Dashboard beside it: `bench_dashboard.py --layout 3page --from-start` (or without `--layout` for the
+two-page fallback).
 
 Console commands:
 - Start and stop: `ARM BATTERY`, `CONNECTED`, `STOP`, `DISCONNECTED`, `QUIT`

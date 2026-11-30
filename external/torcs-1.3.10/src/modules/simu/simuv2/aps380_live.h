@@ -25,6 +25,9 @@ static std::vector<Stream> streams;
 static unsigned long sendErrors;
 static bool initialized = false, paced = false;
 static bool powerRequested = false;
+// Opt-in (APS380_CELL_SOC=1, with APS380_MOCK_POWER_LIMIT=1): the measured cell SOC received in
+// APS380POWER2 packets is the vehicle battery state (see simu.cpp). Off: the native pack model as before.
+static bool cellSocRequested = false;
 static double wallOrigin = -1, simOrigin = 0;
 inline double clockSeconds() { return aps380_platform::clockSeconds(); }
 
@@ -46,6 +49,8 @@ inline void init(int cars) {
     close();
     const char *power=getenv("APS380_MOCK_POWER_LIMIT");
     powerRequested=power && !strcmp(power,"1");
+    const char *cellSoc=getenv("APS380_CELL_SOC");
+    cellSocRequested=powerRequested && cellSoc && !strcmp(cellSoc,"1");
     const char *port=getenv("APS380_LIVE_PORT");
     if (!port || !*port) return;
     char *end=0; long number=strtol(port,&end,10);
@@ -96,13 +101,26 @@ inline void pollPower() {
 inline double propulsionLimit(int car) {
     return car>=0 && car<(int)streams.size() ? streams[car].power.apply(clockSeconds()) : (powerRequested ? 0.0 : 1.0);
 }
+inline bool cellSocMode() { return cellSocRequested; }
+// Latest valid measured cell SOC of a car (cell-SOC mode only); false until the first APS380POWER2 packet.
+inline bool batterySoc(int car, double &soc) {
+    if (!cellSocRequested || car<0 || car>=(int)streams.size() || !streams[car].power.socValid) return false;
+    soc=streams[car].power.soc;
+    return true;
+}
 inline void send(int car, const char *csv, const char *event="sample") {
     if (channel==aps380_platform::invalidSocket || car<0 || car>=(int)streams.size()) return;
     Stream &s=streams[car];
-    char feedback[300]="";
-    if (s.power.enabled) snprintf(feedback,sizeof(feedback),
-        ",\"power_limit\":{\"enabled\":true,\"commanded\":%.9f,\"applied\":%.9f,\"state\":\"%s\",\"sequence\":%lld}",
-        s.power.commanded,s.power.applied,s.power.status,s.power.sequence);
+    char feedback[400]="";
+    if (s.power.enabled) {
+        // Echo of the battery state the simulator used: the cell SOC in cell-SOC mode, null otherwise.
+        char soc[40]="null";
+        if (cellSocRequested && s.power.socValid) snprintf(soc,sizeof(soc),"%.9f",s.power.soc);
+        snprintf(feedback,sizeof(feedback),
+            ",\"power_limit\":{\"enabled\":true,\"commanded\":%.9f,\"applied\":%.9f,\"state\":\"%s\",\"sequence\":%lld,"
+            "\"cell_soc_mode\":%s,\"battery_soc\":%s}",
+            s.power.commanded,s.power.applied,s.power.status,s.power.sequence,cellSocRequested?"true":"false",soc);
+    }
     char packet[4096];
     int count=snprintf(packet,sizeof(packet),
         "{\"version\":1,\"session_id\":%s,\"sequence\":%lu,\"sender_qpc_s\":%.9f,"
@@ -122,6 +140,7 @@ inline void shutdown() {
 namespace aps380_live {
 inline void init(int){} inline void pace(double){} inline void send(int,const char*){}
 inline void pollPower(){} inline double propulsionLimit(int){return 1.0;}
+inline bool cellSocMode(){return false;} inline bool batterySoc(int,double&){return false;}
 inline void shutdown(){}
 }
 #endif

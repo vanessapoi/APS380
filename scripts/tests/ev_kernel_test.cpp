@@ -578,6 +578,52 @@ static int reverseChecks(const aps380::EvParameters &legacy)
     return failures ? 1 : 0;
 }
 
+// Cell-based battery state (simu.cpp with APS380_CELL_SOC=1): the measured cell SOC is the battery state.
+static int cellSocChecks(const aps380::EvParameters &legacy)
+{
+    const int checksBefore = checks, failedBefore = failures;
+    aps380::EvParameters p = legacy;
+    p.brakeRegenMaxTorque = 100.0;
+    p.brakeRegenSocTaperStart = .90;
+    p.brakeRegenSocTaperEnd = .98;
+    const double cap = p.capacityWh;
+    check(aps380::batteryEnergyForStep(p, false, .3, 40000) == 40000, "off: the pack model energy is used");
+    check(aps380::batteryEnergyForStep(p, true, .3, 40000) == .3*cap, "on: energy = cell SOC x capacity");
+    check(aps380::batteryEnergyForStep(p, true, NAN, 40000) == 40000, "on: a non-finite SOC never replaces the state");
+    check(aps380::batteryEnergyForStep(p, true, 1.2, 0) == cap && aps380::batteryEnergyForStep(p, true, -.1, cap) == 0,
+          "on: SOC bounded to 0..1");
+
+    // No double integration: 30 s of full power at a fixed measured SOC leaves the battery state at
+    // exactly that SOC (the simulator never decrements the cell); the pack model alone would drop.
+    double cellEnergy = .5*cap, modelEnergy = .5*cap, packWh = 0;
+    for (int i = 0; i < 15000; ++i) {
+        const double forStep = aps380::batteryEnergyForStep(p, true, .5, cellEnergy);
+        const auto step = aps380::electricStep(p, forStep, 1000, 35, 1, .002, true);
+        cellEnergy = aps380::batteryEnergyAfterStep(true, forStep, step.energyWh);
+        packWh += step.packPower*.002/3600;
+        const auto model = aps380::electricStep(p, modelEnergy, 1000, 35, 1, .002, true);
+        modelEnergy = aps380::batteryEnergyAfterStep(false, modelEnergy, model.energyWh);
+    }
+    check(cellEnergy == .5*cap, "cell mode: no simulator-side SOC decrement over 15000 steps");
+    check(near(modelEnergy, .5*cap - packWh, 1e-6) && packWh > 1800,
+          "model mode: the same pack power integrates (about 1.84 kWh in 30 s)");
+    check(aps380::batteryEnergyForStep(p, true, .4999, cellEnergy) == .4999*cap, "a new measurement replaces the state");
+
+    // The cell SOC drives the propulsion gate, the regeneration headroom and the brake-regen taper.
+    check(aps380::electricStep(p, aps380::batteryEnergyForStep(p, true, 0, 40000), 1000, 35, 1, .002, true).torque == 0,
+          "empty cell: no propulsion even with a charged pack model");
+    check(aps380::electricStep(p, aps380::batteryEnergyForStep(p, true, 1, 0), 1000, 35, 0, .002, true).torque == 0,
+          "full cell: no regeneration even with an empty pack model");
+    const auto mid = aps380::electricStep(p, aps380::batteryEnergyForStep(p, true, .5, 49900), 200, 10, 0, .002, true, .5,
+                                          1.0, 100, false);
+    const auto high = aps380::electricStep(p, aps380::batteryEnergyForStep(p, true, .95, 20000), 200, 10, 0, .002, true, .5,
+                                           1.0, 100, false);
+    check(near(mid.brakeRegenTorque, 100, 1e-9), "cell SOC 0.50: full brake regeneration");
+    check(near(high.brakeRegenTorque, 100*(.98-.95)/(.98-.90), 1e-9), "cell SOC 0.95: brake regeneration tapered (0.375)");
+    std::printf("%d cell-SOC checks, %d failed\n", checks - checksBefore, failures - failedBefore);
+    return failures ? 1 : 0;
+}
+
 int main()
 {
     const aps380::EvParameters p = {404, 202000, 60000, 100, .92, .85, 300, 50000, 355, 62.5, .05};
@@ -623,5 +669,6 @@ int main()
     std::cout << "18 EV kernel checks passed\n";
     const int taper = taperChecks(p);
     const int brakeRegen = brakeRegenChecks(p);
-    return reverseChecks(p) | brakeRegen | taper;
+    const int cellSoc = cellSocChecks(p);
+    return reverseChecks(p) | brakeRegen | taper | cellSoc;
 }

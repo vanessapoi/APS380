@@ -56,6 +56,7 @@ re-run in this period.
 | 27 | Main Battery Dashboard (GUI page 1, `bench_dashboard.py`) | Implemented | Yes | No (11/25 replay only) |
 | 28 | Math/Validation GUI (GUI page 2, `bench_validation.py`) | Implemented | Yes | No (11/25 logs only) |
 | 28a | Three-page dashboard (`bench_dashboard3.py`, `--layout 3page`) and run replay (`replay_run.py`) | Implemented | Yes | No (11/25 replay and mock bench only) |
+| 28b | Unified battery SOC (cell SOC is the TORCS battery state) and one pack-to-cell scaling (`--unified-soc`, `--power-ratio`) | Implemented, opt-in | Yes | No (TORCS AI + mock bench only) |
 | 29 | Existing Tk dashboard `LiveDisplay` (BK8500/mock path) | Implemented | Yes | No (not connected to the ESP32 bench) |
 | 30 | BK8500 driver and BK8500-only live path | Implemented | Yes | Driver: replay tests only |
 | 31 | BK8500 / PSU readback logging in the battery bench | **Missing** | – | – |
@@ -491,6 +492,32 @@ re-run in this period.
   - The pack-vs-cell cards show magnitudes with direction badges; the signed values are on Page 3
     and in the logs.
   - Without `--from-start` the metrics cover only the data read since the window opened (scope chip).
+
+**28b. Unified battery SOC and one pack-to-cell scaling**
+- **Purpose:** the measured cell CC-SOC is the single battery state of the simulated Tesla: TORCS uses
+  it for the propulsion energy gate, regeneration headroom, the brake-regen SOC taper and its reported
+  SOC. One documented ratio r (fraction of the energy-equivalent load) replaces 0.06 × demand gain.
+- **How it works:** `APS380POWER2` feedback packets carry the observer SOC; native
+  `aps380_power_limit.h` stores the latest valid one, `simu.cpp` passes it to `electricStep()` and
+  discards the step's own integration (`batteryEnergyForStep` / `batteryEnergyAfterStep` in
+  `aps380_ev.h`), and the telemetry echoes it. `power_scaling.py` gives the receiver r once with the
+  bench limits as its bounds.
+- **Files:** `aps380_power_limit.h`, `aps380_live.h`, `aps380_ev.h`, `simu.cpp`,
+  `vehicle_power_limit.py`, `torcs_live.py`, `bench/battery/power_scaling.py`, `battery_bench.py`,
+  `bench_live.py`, `bench_dashboard3.py`, `bench/bk8500/live_torcs.py` (scratch AI profile option).
+- **Status:** Implemented, opt-in (`--unified-soc`, `--power-ratio 0.27`). Default off: unchanged.
+- **Tests:** native `vehicle_power_test` (v1/v2, invalid SOC, SOC while latched, loopback echo) and
+  `ev_kernel_test` (no double integration, cell SOC drives the gate and the brake-regen taper);
+  Python `test_unified_soc_feedback.py`, `test_unified_soc.py`; TORCS AI + mock bench runs at
+  initial cell SOC 0.80 / 0.15 / 0.95.
+- **Hardware:** not yet used with the real cell.
+- **Limitations:** E_virt = 185 kWh at r = 0.27 (range reads about 3.7× a 50 kWh pack); SOP limiting
+  starts near 32 % SOC; no charge-side SOP; temperature assumed.
+- **Not hardware-validated; unresolved safety issues** (see `docs/esp32-battery-bench.md`):
+  - unified SOC and current tracking validated with mock hardware only;
+  - higher-current behaviour not validated on a real cell;
+  - the e-load may retain its last setting after ESP32 communication loss;
+  - temperature protection is disabled.
 
 **29. Existing `LiveDisplay`**
 - **Purpose:** Tk dashboard for the BK8500/mock workflows (`--dashboard`).

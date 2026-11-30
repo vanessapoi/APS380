@@ -112,7 +112,7 @@ class Page1Tests(unittest.TestCase):
         self.assertEqual(t['temperature']['text'], bl.NOT_AVAILABLE)
         self.assertEqual(t['pedals']['throttle']['text'], '50')
         self.assertEqual(view['cards']['cell']['kind'], 'MEASURED')
-        self.assertEqual(view['cards']['pack']['kind'], 'SIMULATED')
+        self.assertEqual(view['cards']['pack']['kind'], 'SIMULATED · SOC = PACK MODEL')
         self.assertEqual(view['cards']['pack']['direction'], 'DISCHARGING')        # Producer: pack +10 kW
         self.assertEqual(view['cards']['cell']['direction'], 'DISCHARGING')        # cell -1 A
         self.assertEqual(view['cards']['cell']['current']['text'], '1.00')
@@ -321,6 +321,7 @@ class ReplayToolTests(unittest.TestCase):
         end = p.drive(T0, 2.0)
         p.event(end, 'SOC_FINAL', soc=0.7)
         (p.run / 'esp32' / 'summary.json').write_text('{}', encoding='utf-8')
+        (p.run / 'telemetry' / 'scaling_config.json').write_text('{"cell": {}}', encoding='utf-8')
         before = digest(p.run)
         out = self.root / 'copy'
         n = replay_run.replay(p.run, out, start_s=0.5, clock=self.fake_clock(), sleep=lambda s: None, log=lambda m: None)
@@ -328,6 +329,7 @@ class ReplayToolTests(unittest.TestCase):
         marker = json.loads((out / replay_run.MARKER).read_text(encoding='utf-8'))
         self.assertEqual((marker['replay'], marker['source_run']), (True, 'src'))
         self.assertTrue((out / 'esp32' / 'summary.json').exists())                   # complete: end marker copied
+        self.assertTrue((out / 'telemetry' / 'scaling_config.json').exists())       # scaling for the dashboard
         src = [json.loads(x) for x in (p.run / 'control.jsonl').read_text(encoding='utf-8').splitlines()]
         dst = [json.loads(x) for x in (out / 'control.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertEqual(len(src), len(dst))

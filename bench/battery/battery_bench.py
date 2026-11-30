@@ -573,6 +573,11 @@ def bench_config(args, feedback_info=None):
         'control_log': {'file': 'control.jsonl', 'mode': 'live_append_flush_per_event'},
         'ocv_check_policy': getattr(args, 'ocv_check_policy', None),
         'started_wall_time': getattr(args, 'started_wall_time', None),   # orders runs for --continue-from
+        # One pack-to-cell scaling (power_scaling.py); None when the gain path (0.06 x demand_gain) is used.
+        'power_ratio': getattr(args, 'power_ratio', None),
+        'scaling': getattr(args, 'scaling_summary', None),
+        # The measured cell SOC is the TORCS vehicle battery state (APS380_CELL_SOC=1).
+        'unified_soc': bool(getattr(args, 'unified_soc', False)),
     }
 
 
@@ -734,6 +739,14 @@ def parse_args(argv=None):
     ap.add_argument('--keyboard-profile', choices=('3s', '5s', '8s'))
     ap.add_argument('--demand-gain', type=float, default=1.0,
                     help='Multiplier on the standard TORCS cell demand (scale 0.06: ~-0.9 A at full power)')
+    ap.add_argument('--power-ratio', type=float,
+                    help='TORCS mode: one pack-to-cell scaling r (fraction of the energy-equivalent load) instead of '
+                         'experiment scale 0.06 x --demand-gain; 0.27 = the 11/25 load (see power_scaling.py)')
+    ap.add_argument('--unified-soc', action='store_true',
+                    help='With --propulsion-feedback and --power-ratio: the measured cell SOC is the TORCS vehicle '
+                         'battery state (APS380_CELL_SOC=1)')
+    ap.add_argument('--torcs-profile-dir', type=Path,
+                    help='--torcs ai only: build the AI race profile in this folder instead of .local')
     ap.add_argument('--demand-stale-s', type=float, default=0.5,
                     help='TORCS demand older than this is ignored (cell target 0 A)')
     ap.add_argument('--propulsion-feedback', action='store_true',
@@ -771,6 +784,18 @@ def parse_args(argv=None):
         ap.error('--command-hz must be in [1, 30]')
     if not (math.isfinite(args.demand_gain) and 0 < args.demand_gain <= 10):
         ap.error('--demand-gain must be in (0, 10]')
+    if args.power_ratio is not None:
+        import power_scaling
+        if args.demand != 'torcs':
+            ap.error('--power-ratio needs --demand torcs')
+        if args.demand_gain != 1.0:
+            ap.error('--power-ratio replaces --demand-gain; give only one of them')
+        if not (math.isfinite(args.power_ratio) and 0 < args.power_ratio <= power_scaling.MAX_POWER_RATIO):
+            ap.error(f'--power-ratio must be in (0, {power_scaling.MAX_POWER_RATIO:g}]')
+    if args.unified_soc and not (args.propulsion_feedback and args.power_ratio is not None):
+        ap.error('--unified-soc needs --propulsion-feedback and --power-ratio')
+    if args.torcs_profile_dir is not None and not (args.demand == 'torcs' and args.torcs == 'ai'):
+        ap.error('--torcs-profile-dir is for --demand torcs --torcs ai')
     if not (math.isfinite(args.demand_stale_s) and 0.1 <= args.demand_stale_s <= 2):
         ap.error('--demand-stale-s must be in [0.1, 2]')
     try:
@@ -804,7 +829,15 @@ def start_torcs(args, out, feedback=None):
     from instrument_control import LatestDemand
     from torcs_live import LiveReceiver
     demands = LatestDemand()
-    receiver = LiveReceiver(0, out / 'telemetry', demand_sink=demands, power_feedback=feedback)
+    if getattr(args, 'power_ratio', None) is not None:
+        # One scaling (power_scaling.py): the receiver applies r once, with the bench limits as its bounds,
+        # so the telemetry/HUD cell demand is the bench demand (the bench gain is 1).
+        import power_scaling
+        scaling_config, current_config, _summary = power_scaling.for_ratio(args.power_ratio, args.limits)
+        receiver = LiveReceiver(0, out / 'telemetry', demand_sink=demands, power_feedback=feedback,
+                                current_config=current_config, scaling_config=scaling_config)
+    else:
+        receiver = LiveReceiver(0, out / 'telemetry', demand_sink=demands, power_feedback=feedback)
     if feedback is not None:
         feedback.policy.configure(receiver.processor.cell, receiver.processor.profile)
     receiver.start()
@@ -812,13 +845,19 @@ def start_torcs(args, out, feedback=None):
     if args.torcs != 'listen':
         import os
         from live_torcs import prepare_launch_profile, RUNTIME
-        local = (prepare_launch_profile(args.torcs, args.keyboard_profile) if args.keyboard_profile
-                 else prepare_launch_profile(args.torcs))
+        if args.torcs == 'ai' and getattr(args, 'torcs_profile_dir', None) is not None:
+            local = prepare_launch_profile('ai', ai_destination=args.torcs_profile_dir)
+        else:
+            local = (prepare_launch_profile(args.torcs, args.keyboard_profile) if args.keyboard_profile
+                     else prepare_launch_profile(args.torcs))
         env = dict(os.environ, APS380_LIVE_PORT=str(receiver.port),
                    APS380_LIVE_REALTIME='1' if args.torcs == 'ai' else '0', APS380_TORCS_PROFILE=str(local),
                    APS380_AI_LOG=str(out / 'driver.csv'))
+        env.pop('APS380_CELL_SOC', None)
         if feedback is not None:
             env['APS380_MOCK_POWER_LIMIT'] = '1'  # enable the native propulsion limiter
+            if getattr(args, 'unified_soc', False):
+                env['APS380_CELL_SOC'] = '1'      # the measured cell SOC is the vehicle battery state
         command = [str(RUNTIME / 'wtorcs.exe')]
         if args.torcs == 'ai':
             command += ['-r', str(local / 'race.xml')]
@@ -930,7 +969,8 @@ def run(args):
                                           stale_s=max(0.5, args.limits.esp32_stale_s),
                                           on_event=lambda name, **fields: ctrl._event(name, **fields))
         policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state)
-        feedback = PowerFeedback(policy)
+        # --unified-soc: every feedback packet also carries the measured cell SOC (APS380POWER2).
+        feedback = PowerFeedback(policy, send_soc=bool(args.unified_soc))
         feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path, ocv_policy.min_rest_s,
                                                      ocv_policy.reference_rest_s, continuation),
                          'sop_config': str(sop_path), 'sop_parameters': dataclasses.asdict(params),
@@ -944,6 +984,13 @@ def run(args):
                 print('WARNING: ' + warning)
         print(f'Propulsion feedback ON: initial SOC {initial:.3f}, gain {args.demand_gain:g}, '
               f'SOP max {params.maximum_discharge_A} A / floor {params.minimum_voltage_V} V / R0 {params.r0_ohm} ohm')
+        if args.unified_soc:
+            print('Unified battery SOC ON: TORCS uses the measured cell SOC as the vehicle battery state.')
+    args.scaling_summary = None
+    if getattr(args, 'power_ratio', None) is not None:
+        import power_scaling
+        args.scaling_summary = power_scaling.for_ratio(args.power_ratio, args.limits)[2]
+        print(power_scaling.describe(args.scaling_summary))
     if args.demand == 'torcs':
         receiver, child, ctrl.demand_fn = start_torcs(args, out, feedback)
     (out / 'config.json').write_text(json.dumps(bench_config(args, feedback_info), indent=2), encoding='utf-8')

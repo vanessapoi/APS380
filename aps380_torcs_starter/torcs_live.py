@@ -158,11 +158,16 @@ class LiveProcessor:
         previous = self.previous if same else None
         dt = self.timing.interval(previous['time_s'],row['time_s']) if previous else 0
         gap = dt > self.config['max_sim_gap_s']
+        # Cell-based battery state (APS380_CELL_SOC=1, echoed in the power_limit block): soc and
+        # pack_energy_Wh then mirror the measured cell SOC and are not an integral of the pack power, so
+        # the energy closure applies to the pack model only. The counters and all other checks remain.
+        limit = packet.get('power_limit')
+        cell_soc_mode = isinstance(limit, dict) and limit.get('cell_soc_mode') is True
         if previous:
             if row['discharge_Wh'] < previous['discharge_Wh'] or row['charge_Wh'] < previous['charge_Wh']:
                 raise ValueError('Native energy counters reset')
             closure = previous['pack_energy_Wh']-row['pack_energy_Wh']-interval_net_energy(previous,row)
-            if abs(finite_number('energy closure',closure)) > .00001:
+            if not cell_soc_mode and abs(finite_number('energy closure',closure)) > .00001:
                 raise ValueError('Native energy closure error')
         demand = scale_to_cell(row['pack_power_W'], self.cell)
         # Commit only validated packets. A large gap explicitly rebaselines the
@@ -181,7 +186,8 @@ class LiveProcessor:
                       sender_qpc_s=sender, sender_age_ms=age*1000 if age is not None else None,
                       interval_s=dt, continuity_break=gap, target_available=not gap,
                       send_errors=packet['send_errors'], native_csv=packet['csv'],
-                      car_id=raw['car_id'],profile_id=raw['profile_id'])
+                      car_id=raw['car_id'],profile_id=raw['profile_id'],
+                      battery_state_source='cell' if cell_soc_mode else 'pack_model')
         self.current = result if not gap else None
         self.history.append(result)
         return result

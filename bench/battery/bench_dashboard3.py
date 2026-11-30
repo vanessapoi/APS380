@@ -187,6 +187,44 @@ def alert_of(chips, mode):
     return {'role': 'none', 'title': '', 'text': 'No active warnings', 'detail': ''}
 
 
+def unified_view(snap, scaling=None, mode=None):
+    """Whether TORCS uses the measured cell SOC as its battery state, and how well its echo matches.
+
+    'recorded' (a replay) and 'mock' (a MockBench cell) say what the unified state was demonstrated with, so a
+    replay or a mock run never reads like a live check on the real cell."""
+    unified = bool(snap['run'].get('unified_soc') or (scaling or {}).get('unified_soc'))
+    veh = snap['vehicle']
+    source = (veh.get('battery_state_source') or {}).get('value')
+    echo_r = veh.get('battery_soc_torcs') or {}
+    echo, cc = echo_r.get('value'), snap['soc']['cc_soc'].get('value')
+    diff = (echo - cc) * 100 if bl._finite(echo) and bl._finite(cc) else None
+    if source == 'cell' and bl._finite(echo):
+        state, text = 'UNIFIED', 'TORCS battery = measured cell SOC'
+    elif unified:
+        state, text = 'WAITING', 'unified SOC requested; no cell SOC echoed by TORCS yet'
+    else:
+        state, text = 'INDEPENDENT', 'TORCS battery = independent 50 kWh pack model'
+    recorded_run = (mode or {}).get('mode') == 'REPLAY'
+    mock = snap['run'].get('device') == 'mock'
+    tags = [t for t, on in (('recorded', recorded_run), ('MOCK cell', mock)) if on]
+    return {'unified': unified, 'state': state, 'text': text, 'echo': echo, 'diff_pp': diff,
+            'echo_stale': bool(echo_r.get('stale')), 'recorded': recorded_run, 'mock': mock,
+            'qualifier': ', '.join(tags)}
+
+
+def scaling_line(snap, scaling):
+    """The live pack-to-cell scaling: Tesla pack kW x k_eff -> cell W -> requested current (display)."""
+    if not scaling:
+        return {'text': 'scaled to one cell (scaling not recorded)', 'ratio': None}
+    pack = (snap['vehicle'].get('pack_power_kW') or {}).get('value')
+    head = f"r {scaling['ratio']:.3g} · k_eff {scaling['k_eff']:.3g} W/W · 1 cell = {scaling['virtual_pack_Wh'] / 1000:.0f} kWh"
+    if not bl._finite(pack):
+        return {'text': head, 'ratio': scaling['ratio']}
+    cell_W = -pack * 1000 * scaling['k_eff']                       # charging positive
+    return {'text': f"Tesla {pack:+.1f} kW × k_eff → cell {cell_W:+.2f} W → {cell_W / scaling['nominal_V']:+.2f} A   ({head})",
+            'ratio': scaling['ratio'], 'cell_W': cell_W}
+
+
 class Page1Model:
     """Page 1 (Main) content from a snapshot: big numbers, pack vs cell, short status."""
 
@@ -194,11 +232,20 @@ class Page1Model:
     def build(cls, snap, ctx):
         status = snap['health']['status']
         mode = ctx['mode']
+        uni = unified_view(snap, ctx.get('scaling'), mode)
         cell_kind = recorded(bd.KIND_LABELS.get(snap['cell']['voltage_V'].get('kind'), 'NOT AVAILABLE'), mode)
         tiles = {}
         soc = bd.value_view(snap['soc']['cc_soc'], '.1f', 100.0, '%', status)
-        tiles['soc'] = dict(soc, title='CELL SOC (CC ESTIMATE)', bar=fraction_of(snap['soc']['cc_soc']),
-                            sub=short_state(soc) or 'ESTIMATE')
+        if uni['unified']:
+            sub = {'UNIFIED': 'TORCS used it' if uni['recorded'] else 'TORCS uses this SOC',
+                   'WAITING': 'TORCS echo: waiting'}.get(uni['state'], '')
+            if uni['qualifier']:
+                sub += f" ({uni['qualifier']})"
+            tiles['soc'] = dict(soc, title='BATTERY SOC (CELL CC)', bar=fraction_of(snap['soc']['cc_soc']),
+                                sub=short_state(soc) or sub)
+        else:
+            tiles['soc'] = dict(soc, title='CELL SOC (CC ESTIMATE)', bar=fraction_of(snap['soc']['cc_soc']),
+                                sub=short_state(soc) or 'ESTIMATE')
         prop = bd.value_view(snap['propulsion']['applied_fraction'], '.0f', 100.0, '%', status)
         sop = bd.value_view(snap['sop']['max_discharge_W'], '.1f', 1.0, 'W', status)
         tiles['propulsion'] = dict(prop, title='AVAILABLE PROPULSION',
@@ -217,12 +264,12 @@ class Page1Model:
         tiles['pedals'] = {'title': 'PEDALS', 'throttle': dict(throttle, bar=fraction_of(snap['vehicle']['throttle'])),
                            'brake': dict(brake, bar=fraction_of(snap['vehicle']['brake']))}
         tiles['drive'] = cls.drive(snap, status)
-        cards = cls.cards(snap, status, cell_kind)
+        cards = cls.cards(snap, status, cell_kind, uni)
         chips = [bd.MainPageModel.esp32_status(snap), torcs_status(snap), bd.MainPageModel.bench_status(snap, status),
                  bd.MainPageModel.propulsion_status(snap)]
         scope = bd.MathPageModel.scope(snap)
         return {'status': status, 'tiles': tiles, 'cards': cards, 'chips': chips + [scope],
-                'alert': alert_of(chips, mode)}
+                'alert': alert_of(chips, mode), 'unified': uni, 'scaling': scaling_line(snap, ctx.get('scaling'))}
 
     @staticmethod
     def drive(snap, status):
@@ -244,11 +291,20 @@ class Page1Model:
         return {'title': 'DRIVE STATE', 'text': value, 'kind': value, 'sub': sub, 'state': 'live'}
 
     @staticmethod
-    def cards(snap, status, cell_kind):
+    def cards(snap, status, cell_kind, uni=None):
         veh, cell = snap['vehicle'], snap['cell']
+        uni = uni or {'unified': False, 'state': 'INDEPENDENT'}
+        # Unified: the SOC TORCS reports it used (the cell); otherwise the independent pack model's SOC.
+        soc_r = veh.get('battery_soc_torcs') if uni['unified'] else veh['pack_soc_simulated']
         pack = {'power': directed(veh['pack_power_kW'], True, 0.05, '.1f', 1.0, 'kW', status),
                 'current': directed(veh['pack_current_A'], True, 0.15, '.0f', 1.0, 'A', status),
-                'soc': bd.value_view(veh['pack_soc_simulated'], '.1f', 100.0, '%', status)}
+                'soc': bd.value_view(soc_r or {}, '.1f', 100.0, '%', status)}
+        cur = snap['currents']
+        req = bd.value_view(cur.get('requested_A') or {}, '+.2f', 1.0, 'A', status)
+        app = bd.value_view(cur.get('applied_A') or {}, '+.2f', 1.0, 'A', status)
+        meas = bd.value_view(cell['current_A'], '+.2f', 1.0, 'A', status)
+        currents = '   '.join(f"{name} {v['text']} A" if v['state'] != 'na' else f'{name} —'
+                               for name, v in (('requested', req), ('setpoint', app), ('measured', meas)))
         cel = {'power': directed(cell['power_W'], False, 0.08, '.2f', 1.0, 'W', status),
                'current': directed(cell['current_A'], False, 0.02, '.2f', 1.0, 'A', status),
                'voltage': bd.value_view(cell['voltage_V'], '.3f', 1.0, 'V', status)}
@@ -259,10 +315,11 @@ class Page1Model:
             return bl.NOT_AVAILABLE if v['state'] == 'na' else f"{v['text']} Wh"
         pack_energy = f"run energy: regen {wh('pack_regen_Wh', '.1f')} · discharge {wh('pack_discharge_Wh', '.1f')}"
         cell_energy = f"run energy: charge {wh('cell_charge_Wh', '.3f')} · discharge {wh('cell_discharge_Wh', '.3f')}"
+        pack_kind = 'SIMULATED · SOC = CELL' if uni['unified'] else 'SIMULATED · SOC = PACK MODEL'
         return {'pack': dict(pack, direction=pack['power']['direction'] or pack['current']['direction'],
-                             kind='SIMULATED', energy=pack_energy),
+                             kind=pack_kind, energy=pack_energy),
                 'cell': dict(cel, direction=cel['current']['direction'] or cel['power']['direction'],
-                             kind=cell_kind, energy=cell_energy)}
+                             kind=cell_kind, energy=cell_energy, currents=currents)}
 
 
 def binding_constraint(sop, params=None):
@@ -324,7 +381,17 @@ class Page2Model:
         ocv['role'] = {'QUALIFIED': 'good', 'APPROXIMATE': 'warning'}.get(ocv['qualification'], 'neutral')
         events = ctx.get('soc_events') or {}
         rea = events.get('reanchors') or {}
+        scaling = ctx.get('scaling')
+        uni = unified_view(snap, scaling, mode)
         table = [bd.metric_row('Capacity Q', _cfg_value(sopp.get('capacity_Ah'), 'g', 'Ah'), 'CONFIG'),
+                 bd.metric_row('TORCS battery state', {'UNIFIED': 'cell SOC (unified)', 'WAITING': 'waiting for echo',
+                                                       'INDEPENDENT': 'pack model'}[uni['state']]
+                               + (f" · {uni['qualifier']}" if uni['qualifier'] and uni['state'] != 'INDEPENDENT' else ''),
+                               'LOGGED'),
+                 bd.metric_row('TORCS echo − cell CC-SOC', f"{uni['diff_pp']:+.2f} %p" if uni['diff_pp'] is not None
+                               else bl.NOT_AVAILABLE, 'COMPUTED',
+                               detail='TORCS reports the SOC it used; the bench sends the observer SOC every packet'),
+                 cls.soc_consistency_row(snap, scaling),
                  bd.metric_row('SOC re-anchors (gap / reboot)', f"{rea.get('gap', 0)} / {rea.get('reboot', 0)}"
                                if events else bl.NOT_AVAILABLE, 'LOGGED'),
                  bd.metric_row('SOC clamped at 0 / 100 %', f"{events.get('clamp_episodes', 0)} episode(s)"
@@ -359,7 +426,8 @@ class Page2Model:
         return {'status': status, 'cc': cc, 'initial': init, 'ocv': ocv, 'table': table, 'cards': cards,
                 'constraints': constraints, 'reason': dict(reason, raw=raw_reason), 'validity': validity,
                 'temperature': temperature, 'ocv_model': dict(ocv_model, kind=ocv_model['kind']),
-                'vmin': vmin_line, 'ocv_points': cls.ocv_points(val), 'variables': cls.variables(params),
+                'vmin': vmin_line, 'ocv_points': cls.ocv_points(val), 'variables': cls.variables(params, scaling),
+                'unified': uni,
                 'policy_text': cls.policy_text(params)}
 
     @staticmethod
@@ -388,9 +456,27 @@ class Page2Model:
                 f"measured ({source}).")
 
     @staticmethod
-    def variables(params):
+    def soc_consistency_row(snap, scaling):
+        """Cell SOC change since the start vs the change the Tesla pack energy predicts on E_virt."""
+        init = snap['soc']['initial_soc'].get('value')
+        cc = snap['soc']['cc_soc'].get('value')
+        e = snap.get('energy') or {}
+        dis, reg = (e.get('pack_discharge_Wh') or {}).get('value'), (e.get('pack_regen_Wh') or {}).get('value')
+        if not (scaling and bl._finite(init) and bl._finite(cc) and bl._finite(dis) and bl._finite(reg)):
+            return bd.metric_row('ΔSOC measured / from Tesla energy', bl.NOT_AVAILABLE)
+        expected = (dis - reg) / scaling['virtual_pack_Wh'] * 100
+        return bd.metric_row('ΔSOC measured / from Tesla energy', f"{(cc - init) * 100:+.2f} / {-expected:+.2f} %p",
+                             'COMPUTED', detail='expected = -(pack discharge - regen) / E_virt; differences: '
+                                                'losses, auxiliary load, nominal-voltage current, clamps, slew')
+
+    @staticmethod
+    def variables(params, scaling=None):
         s, pol = params['sop'], params['policy']
-        rows = [('Q', 'cell capacity', _cfg_value(s.get('capacity_Ah'), 'g', 'Ah')),
+        rows = [('r, k_eff', 'pack-to-cell power ratio, cell W per pack W',
+                 f"{scaling['ratio']:.3g}, {scaling['k_eff']:.3g}" if scaling else bl.NOT_AVAILABLE),
+                ('E_virt', 'Tesla energy one cell represents (E_pack / r)',
+                 f"{scaling['virtual_pack_Wh'] / 1000:.0f} kWh" if scaling else bl.NOT_AVAILABLE),
+                ('Q', 'cell capacity', _cfg_value(s.get('capacity_Ah'), 'g', 'Ah')),
                 ('R0, ΔR', 'assumed resistance, margin', bl.NOT_AVAILABLE if not bl._finite(s.get('r0_ohm')) else
                  f"{s['r0_ohm']:g} Ω, {s.get('r0_margin_ohm', 0):g} Ω"),
                 ('V_min', 'voltage floor', _cfg_value(s.get('minimum_voltage_V'), 'g', 'V')),
@@ -460,13 +546,19 @@ class Page3Model:
                 'instruments': instruments, 'kcl_tolerance': _cfg_value(tol * 1000 if bl._finite(tol) else None, 'g', 'mA'),
                 'kcl_tolerance_A': tol if bl._finite(tol) else None, 'sources': sources,
                 'skipped': f'{skipped / 1e6:.1f} MB' if skipped else '0', 'invalid_lines': invalid,
-                'scope': bd.MathPageModel.scope(snap), 'coverage': val.get('coverage') or {}}
+                'scope': bd.MathPageModel.scope(snap), 'coverage': val.get('coverage') or {},
+                'scaling': scaling_line(snap, ctx.get('scaling')),
+                'scaling_source': (ctx.get('scaling') or {}).get('source') or 'not recorded'}
 
 
 EQUATIONS = (
     ('CC-SOC   (I > 0 = charging)', [
         'SOC_k = clip[0,1]( SOC_k−1 + ½(I_k−1 + I_k)·Δt / (3600·Q) )',
-        'Δt ≤ 1 s; a longer gap or ESP32 reboot re-anchors (not integrated); unity charge efficiency']),
+        'Δt ≤ 1 s; a longer gap or ESP32 reboot re-anchors (not integrated); unity charge efficiency',
+        'Unified (--unified-soc): TORCS battery SOC = latest valid SOC_cc (APS380POWER2)']),
+    ('Scaling   (power_scaling.py, one ratio r)', [
+        'k_eff = r·E_cell / E_pack;   E_virt = E_pack / r',
+        'I_req = −P_pack·k_eff / V_nom   (cell, + = charging)']),
     ('OCV CHECK   (recorded only; SOC never corrected)', [
         'SOC_OCV = OCV⁻¹(V_cell);   Δ = 100·(SOC_cc − SOC_OCV) %p']),
     ('SOP   (cell_sop.py; I_allow = discharge size)', [
@@ -476,8 +568,7 @@ EQUATIONS = (
         'I_allow = min(I_max, I_V, I_SOC)   (0 if T ∉ [T_min, T_max])',
         'I_p = min(I_allow, V_g / (2R));   P_SOP = max(0, (V_g − I_p·R)·I_p)']),
     ('Propulsion fraction   (vehicle_mapping, battery_feedback)', [
-        'k = (V_nom·Q_cell / E_pack,eq)·s_exp   (cell W per pack W)',
-        'P_pack = P_SOP / (gain·k)',
+        'P_pack = P_SOP / k_eff   (k_eff = gain·k on the gain path)',
         'f = min(P_rated, max(0, η·(P_pack − P_aux))) / P_rated',
         'f rounded down to 1e-9; f = 0 unless bench RUNNING and ESP32 fresh']),
 )
@@ -485,14 +576,47 @@ EQUATIONS = (
 
 # ---------------------------------------------------------------------------------------------- data source
 
-class LiveSource3(bd.LiveSource):
-    """The two-page LiveSource plus the run mode, config, SOC events and two extra telemetry series."""
+def scaling_info(folder, config):
+    """Pack-to-cell scaling of a run, from what the run recorded (None if not recorded).
 
-    EXTRA_SERIES = {'pack_soc': ('soc', 100.0), 'sop_ocv_candidate_V': ('sop_ocv_candidate_V', 1.0)}
+    --power-ratio runs record r directly; older runs (gain path) used experiment_scale x demand_gain, which
+    is the same ratio of the energy-equivalent load. E_cell and E_pack come from the receiver's saved
+    telemetry/scaling_config.json and vehicle_profile.json (the values the run actually used).
+    """
+    if not folder:
+        return None
+    tel = Path(folder) / 'telemetry'
+    try:
+        scaling = json.loads((tel / 'scaling_config.json').read_text(encoding='utf-8'))
+        profile = json.loads((tel / 'vehicle_profile.json').read_text(encoding='utf-8'))
+        cell = scaling['cell']
+        v, q, scale = float(cell['nominal_voltage_V']), float(cell['capacity_Ah']), float(cell['experiment_scale'])
+        e_pack = float(profile['unvalidated']['capacity_Wh'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    cfg = config or {}
+    gain = cfg.get('demand_gain') if bl._finite(cfg.get('demand_gain')) else 1.0
+    ratio = scale * gain
+    if not (ratio > 0 and v > 0 and q > 0 and e_pack > 0):
+        return None
+    k_eff = ratio * v * q / e_pack
+    source = (f"--power-ratio {cfg['power_ratio']:g}" if bl._finite(cfg.get('power_ratio'))
+              else f'experiment scale {scale:g} x demand gain {gain:g}')
+    return {'ratio': ratio, 'k_eff': k_eff, 'virtual_pack_Wh': e_pack / ratio, 'pack_Wh': e_pack,
+            'cell_Wh': v * q, 'nominal_V': v, 'source': source, 'gain': gain, 'experiment_scale': scale,
+            'unified_soc': bool(cfg.get('unified_soc'))}
+
+
+class LiveSource3(bd.LiveSource):
+    """The two-page LiveSource plus the run mode, config, scaling, SOC events and extra telemetry series."""
+
+    EXTRA_SERIES = {'pack_soc': ('soc', 100.0), 'sop_ocv_candidate_V': ('sop_ocv_candidate_V', 1.0),
+                    'torcs_battery_soc': ('vehicle_limit_battery_soc', 100.0)}
 
     def __init__(self, live, period_s=0.1, threaded=True, validation=None, soc_events=None):
         self.soc_events = soc_events
         self._mode = (None, None)
+        self._scaling = (None, None)
         super().__init__(live, period_s, threaded, validation)
 
     def _extra(self, name, window_s, end):
@@ -512,8 +636,11 @@ class LiveSource3(bd.LiveSource):
             folder = snap['run'].get('folder')
             if self._mode[0] != (folder, snap['run'].get('device')):
                 self._mode = ((folder, snap['run'].get('device')), run_mode(snap))
+            key = (folder, self.live.config is not None, bool(self.live.buf.telemetry))
+            if self._scaling[0] != key or self._scaling[1] is None and self.live.buf.telemetry:
+                self._scaling = (key, scaling_info(folder, self.live.config))
             first = getattr(self.validation, 'first_host', None) if self.validation is not None else None
-            ctx = {'mode': self._mode[1], 'config': self.live.config,
+            ctx = {'mode': self._mode[1], 'config': self.live.config, 'scaling': self._scaling[1],
                    'soc_events': self.soc_events.summary() if self.soc_events is not None else None,
                    'elapsed_s': (end - first) if first is not None and end is not None else None}
         return snap, histories, end, summary, ctx
@@ -738,8 +865,10 @@ class Page1Main(BasePage):
             if side == 'cell':
                 link = tk.Frame(left, bg=THEME['page'])
                 link.pack(fill='x', pady=ui.px(2))
-                self.label(link, '↓  scaled to one cell (× scale × gain, then clamps)', 13.5, THEME['ink2'],
-                           bg=THEME['page']).pack(side='left', padx=ui.px(16))
+                # Live scaling: Tesla pack kW x k_eff -> cell W -> requested A (one ratio r).
+                self.scaling_label = self.label(link, '↓  scaled to one cell', 12, THEME['coast_ink'],
+                                                bg=THEME['page'], wraplength=ui.px(490), justify='left')
+                self.scaling_label.pack(side='left', padx=ui.px(10))
             accent = THEME['pack'] if side == 'pack' else THEME['cell']
             outer = tk.Frame(left, bg=accent)
             outer.pack(fill='x')
@@ -764,6 +893,10 @@ class Page1Main(BasePage):
             energy = self.label(box, '', 12, THEME['ink2'])
             energy.pack(fill='x', pady=(ui.px(6), 0))
             self.cards[side] = {'kind': kind, 'badge': badge, 'values': values, 'energy': energy}
+            if side == 'cell':                                   # requested / applied / measured current
+                currents = self.label(box, '', 12, THEME['coast_ink'])
+                currents.pack(fill='x', pady=(ui.px(2), 0))
+                self.cards[side]['currents'] = currents
         self.label(left, 'Sizes shown; direction by badge (display only).', 11.5, THEME['ink2'],
                    bg=THEME['page']).pack(fill='x', pady=(ui.px(6), 0), padx=ui.px(4))
 
@@ -856,6 +989,7 @@ class Page1Main(BasePage):
                              font=self.ui.font(40 if d['state'] != 'na' else 24, True))
         w['sub'].configure(text=d['sub'], fg=ink if d['state'] == 'live' else THEME['ink2'])
         self._refresh_cards(view['cards'])
+        self.scaling_label.configure(text='↓  ' + view['scaling']['text'])
         for widget, c in zip(self.chips, view['chips']):
             self.chip(widget, c)
         if redraw_plots:
@@ -880,6 +1014,8 @@ class Page1Main(BasePage):
                 label.configure(text=f"{v['text']} {v['unit']}".strip() if v['state'] != 'na' else '—',
                                 fg=STATE_INK.get(v['state'], THEME['ink']))
             w['energy'].configure(text=c['energy'])
+            if 'currents' in w:
+                w['currents'].configure(text=c.get('currents', ''))
 
     def _redraw(self, snap, histories, end):
         status = snap['health']['status']
@@ -929,7 +1065,7 @@ class Page1Main(BasePage):
 
 class Page2Modeling(BasePage):
     title = '2  Modeling & Estimation'
-    series = ('measured_soc', 'pack_soc', 'cell_voltage_V', 'sop_ocv_candidate_V', 'sop_max_discharge_A',
+    series = ('measured_soc', 'pack_soc', 'torcs_battery_soc', 'cell_voltage_V', 'sop_ocv_candidate_V', 'sop_max_discharge_A',
               'sop_voltage_constraint_A', 'requested_fraction', 'applied_fraction', 'sop_max_discharge_W')
     needs_validation = True
 
@@ -1007,17 +1143,19 @@ class Page2Modeling(BasePage):
         ax = self.ax_soc = self.fig_soc.add_subplot(1, 1, 1)
         style_axes(ax, ui)
         self.l_cc, = ax.plot([], [], color=THEME['cell'], linewidth=2.2, label='cell CC-SOC')
-        self.l_pack, = ax.plot([], [], color=THEME['pack'], linewidth=1.6, label='pack SOC (sim.)')
+        self.l_pack, = ax.plot([], [], color=THEME['pack'], linewidth=1.6, label='TORCS battery SOC')
+        self.l_echo, = ax.plot([], [], color=THEME['regen_ink'], linewidth=1.2, linestyle='--',
+                               label='TORCS echo (unified)')
         self.m_qual, = ax.plot([], [], linestyle='none', marker='o', markersize=7, color=THEME['ink'],
                                label='OCV qualified')
         self.m_appr, = ax.plot([], [], linestyle='none', marker='o', markersize=7, markerfacecolor='none',
                                markeredgecolor=THEME['ink'], markeredgewidth=1.5, label='OCV approx.')
-        legend_above(ax, None, 2, row=True)
+        legend_above(ax, None, 3, row=True)
         self.fig_soc.subplots_adjust(left=0.12, right=0.97, top=0.76, bottom=0.12)
         self.canvas_soc.get_tk_widget().pack(fill='both', expand=True)
         table = self.card(col, padx=12, pady=6)
         table.pack(fill='x', pady=(ui.px(8), 0))
-        self.soc_rows = self.rows(table, 3, 11.5, 12, 9)
+        self.soc_rows = self.rows(table, 6, 11, 11.5, 9)
 
     def _build_sop(self, col):
         ui, tk = self.ui, self.tk
@@ -1096,7 +1234,7 @@ class Page2Modeling(BasePage):
         for title, lines in EQUATIONS:
             self.label(box, title, 10.5, THEME['ink2'], True).pack(fill='x', pady=(ui.px(5), ui.px(2)))
             for text in lines:
-                if text.startswith(('Δt', 'f rounded')):
+                if text.startswith(('Δt', 'f rounded', 'Unified')):
                     self.label(box, text, 10, THEME['ink2'], wraplength=wrap, justify='left').pack(fill='x')
                 else:
                     self.label(box, text, 12.5, family='Cambria', bg=THEME['eq_bg'], padx=ui.px(8),
@@ -1112,7 +1250,7 @@ class Page2Modeling(BasePage):
         grid.pack(fill='x')
         grid.columnconfigure(1, weight=1)
         self.var_rows = []
-        for r in range(8):
+        for r in range(10):
             a = self.label(grid, '', 11, family='Cambria')
             a.grid(row=r, column=0, sticky='w')
             b = self.label(grid, '', 10.5, THEME['ink2'])
@@ -1201,6 +1339,7 @@ class Page2Modeling(BasePage):
         fs = 10.5
         vals = set_line(self.l_cc, histories.get('measured_soc', []), end, 100.0, alpha)
         vals += set_line(self.l_pack, histories.get('pack_soc', []), end, 1.0, alpha)
+        vals += set_line(self.l_echo, histories.get('torcs_battery_soc', []), end, 1.0, alpha)
         pts = [(h - end, v, q) for h, v, q in view['ocv_points'] if -window <= h - end <= 0]
         self.m_qual.set_data([p[0] for p in pts if p[2]], [p[1] for p in pts if p[2]])
         self.m_appr.set_data([p[0] for p in pts if not p[2]], [p[1] for p in pts if not p[2]])
@@ -1267,6 +1406,8 @@ class Page3Bench(BasePage):
         self.label(head, 'TORCS demand → cell current', 13, bold=True).pack(side='left')
         self.chain_note = self.label(head, '', 10, THEME['ink2'])
         self.chain_note.pack(side='right')
+        self.chain_scaling = self.label(box, '', 11, THEME['coast_ink'])
+        self.chain_scaling.pack(fill='x', pady=(ui.px(2), 0))
         steps = tk.Frame(box, bg=THEME['surface'])
         steps.pack(fill='x', pady=(ui.px(6), 0))
         self.steps = []
@@ -1418,6 +1559,7 @@ class Page3Bench(BasePage):
             k.configure(text=s['kind'])
         self.chain_note.configure(text=chain['note'].split('. TORCS raw')[0] if len(stages) == 6
                                   else stages[0]['stage'])
+        self.chain_scaling.configure(text=f"{view['scaling']['text']}   ·   source: {view['scaling_source']}")
         for w, row in zip(self.counters, chain['counters']):
             w.configure(text=f"{row['label']}: {row['text']}", fg=THEME['dim'] if row['state'] == 'na'
                         else THEME['coast_ink'])
@@ -1616,6 +1758,13 @@ class Dashboard3App:
         else:
             run = bd.MainPageModel.header(snap)['run']
             name = run
+        sc = ctx.get('scaling')
+        if sc:
+            name += f"  ·  r {sc['ratio']:.3g}"
+        uni = unified_view(snap, sc, ctx.get('mode'))
+        if uni['unified']:
+            name += '  ·  unified SOC' + ('' if uni['state'] == 'UNIFIED' else ' (waiting)') + (
+                f" ({uni['qualifier']})" if uni['qualifier'] else '')
         header['run'].configure(text=name[:90] + (f"   ·   reader error: {self.source.error}"[:60]
                                                   if self.source.error else ''))
         el = ctx.get('elapsed_s')

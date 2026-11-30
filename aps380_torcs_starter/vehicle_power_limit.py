@@ -29,10 +29,18 @@ class DemoPolicy:
         return soc,fraction
 
 
+def valid_soc(value):
+    return type(value) in (int,float) and math.isfinite(value) and 0<=value<=1
+
+
 class PowerFeedback:
-    """Receiver-thread sends only; UI/console set events, never hardware I/O."""
-    def __init__(self,policy=DemoPolicy(),clock=time.perf_counter):
-        self.policy,self.clock=policy,clock
+    """Receiver-thread sends only; UI/console set events, never hardware I/O.
+
+    send_soc=True (bench --unified-soc): every packet is APS380POWER2 and also carries the policy's SOC
+    (the measured cell SOC), which the simulator then uses as the vehicle battery state. Without a valid
+    SOC the packet falls back to APS380POWER1, so the simulator keeps its last valid cell SOC."""
+    def __init__(self,policy=DemoPolicy(),clock=time.perf_counter,send_soc=False):
+        self.policy,self.clock,self.send_soc=policy,clock,bool(send_soc)
         self.sequence=0;self.session=None;self.error='';self.latest={}
         self.fatal=threading.Event()
         self.reset=threading.Event();self.reset.set() # One initial opt-in reset, no auto-retry.
@@ -78,7 +86,10 @@ class PowerFeedback:
             vehicle_limit_state=ack['state'],vehicle_limit_ack_sequence=ack['sequence'],
             vehicle_limit_policy=(self.policy.label if hasattr(self.policy,'label') else
                 'FIXED MOCK TEST' if self.policy.fixed_fraction is not None else 'DEMO SIMULATED SOC; NOT VALIDATED SOP'),
-            vehicle_limit_error=self.error)
+            vehicle_limit_error=self.error,
+            # Battery state the simulator reports it used: the cell SOC in cell-SOC mode (None otherwise).
+            vehicle_limit_cell_soc_mode=ack.get('cell_soc_mode') is True,
+            vehicle_limit_battery_soc=ack['battery_soc'] if valid_soc(ack.get('battery_soc')) else None)
         row.update(details)
         if (self.stopping.is_set() and self.stop_sequence is not None and
                 ack['sequence']>=self.stop_sequence and ack['applied']==0):
@@ -87,11 +98,15 @@ class PowerFeedback:
         can_send=(not self.error and not self.fatal.is_set()) or self.stopping.is_set()
         if row['target_available'] and not self.paused.is_set() and can_send:
             reset=int(self.reset.is_set() and not self.stopping.is_set())
-            packet=f'APS380POWER1 {self.session} {self.sequence} {self.clock():.9f} {fraction:.9f} {reset}'
+            soc_sent=soc if self.send_soc and valid_soc(soc) else None
+            packet=(f'APS380POWER2 {self.session} {self.sequence} {self.clock():.9f} {fraction:.9f} {reset} {soc_sent:.9f}'
+                    if soc_sent is not None else
+                    f'APS380POWER1 {self.session} {self.sequence} {self.clock():.9f} {fraction:.9f} {reset}')
             try:
                 sock.sendto(packet.encode('ascii'),address)
                 if self.stopping.is_set() and self.stop_sequence is None:self.stop_sequence=self.sequence
-                row.update(vehicle_limit_sent_sequence=self.sequence,vehicle_limit_reset_sent=bool(reset))
+                row.update(vehicle_limit_sent_sequence=self.sequence,vehicle_limit_reset_sent=bool(reset),
+                           vehicle_limit_soc_sent=soc_sent)
                 self.sequence+=1
                 self.reset.clear()
             except OSError as exc:

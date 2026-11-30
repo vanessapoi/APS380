@@ -65,8 +65,14 @@ telemetry peer's IP/port. Each car/race has its own existing session identifier.
 
 ```text
 APS380POWER1 <session_id> <sequence> <sender_monotonic_s> <fraction> <reset_0_or_1>
+APS380POWER2 <session_id> <sequence> <sender_monotonic_s> <fraction> <reset_0_or_1> <cell_soc>
 ```
 
+- Version 2 (2026-11-30, battery bench `--unified-soc`) adds the measured cell SOC (fraction, finite
+  in [0,1]). Both versions are accepted; every rule below applies to both. A valid SOC is stored when
+  the packet is fresh, in-session and in order, also while propulsion is latched, so the simulator
+  always holds the latest measured SOC. An out-of-range or non-finite SOC latches `FAULT_INVALID`.
+  The SOC is used only with `APS380_CELL_SOC=1` (see "Cell-based battery state" below).
 - ASCII, at most 512 bytes, no extra tokens; fraction finite in [0,1].
 - Sequence integer 0..1,000,000,000; duplicates/replays do not refresh expiry.
 - Shared monotonic clock is required (verified by the Python launcher on this
@@ -105,6 +111,25 @@ No mock result establishes physical battery safety.
 Missing native acknowledgement support (for example an old simulator DLL), or an
 invalid acknowledgement, stops the launched trial promptly and reports FAIL;
 the launcher cannot claim that an unsupported simulator applied a zero command.
+
+## Cell-based battery state (`APS380_CELL_SOC=1`)
+
+Opt-in, only together with `APS380_MOCK_POWER_LIMIT=1` (the battery bench sets both with
+`--unified-soc`). The latest valid cell SOC received in `APS380POWER2` packets is the vehicle battery
+state:
+
+- `simu.cpp` passes `cell SOC × capacity Wh` to `electricStep()` every physics step
+  (`aps380::batteryEnergyForStep`). The propulsion energy gate, the regeneration headroom and the
+  brake-pedal regeneration SOC taper (90–98 %) therefore use the cell SOC.
+- The step's own integrated energy is discarded (`aps380::batteryEnergyAfterStep`): the simulator never
+  decrements or overwrites the cell SOC; only a new measurement changes it. The battery energy reported
+  in telemetry (`soc`, `pack_energy_Wh`) mirrors the cell. Pack power and the `discharge_Wh` /
+  `charge_Wh` counters stay vehicle-scale values.
+- Before the first cell SOC (limiter `WAITING`, propulsion zero) the pack model is used.
+- The telemetry `power_limit` block echoes `"cell_soc_mode"` and `"battery_soc"` (the SOC the simulator
+  used, `null` before the first one). The Python receiver then skips only the pack-model energy
+  closure check, because the battery energy is a measurement mirror, not an integral.
+- Off (default): byte-for-byte the previous behaviour; `APS380POWER1` packets carry no SOC.
 
 ## Dashboard and evidence
 

@@ -56,6 +56,23 @@ inline int selectEvGear(const EvParameters &p, int current, int requested, doubl
 // every limit. Friction compensation must use this value, never the request.
 struct EvStep { double torque, shaftPower, packPower, energyWh, brakeRegenTorque; };
 
+// Cell-based battery state (opt-in). The measured cell SOC is the single source of truth: every step
+// passes the latest valid cell SOC to electricStep() as its energy state, so the propulsion gate, the
+// regeneration headroom and the brake-regen SOC taper all use the cell, and the vehicle's battery
+// energy (telemetry soc / pack_energy_Wh) mirrors it. electricStep's own next energy is NOT kept in this
+// mode: the cell SOC is never decremented or overwritten by the simulator; only a new measurement
+// changes it. The pack power and the discharge/charge counters are still the vehicle-scale values.
+inline double batteryEnergyForStep(const EvParameters &p, bool cellMode, double cellSoc, double modelEnergyWh)
+{
+    if (!cellMode || !std::isfinite(cellSoc)) return modelEnergyWh;
+    return (std::max)(0.0, (std::min)(1.0, cellSoc)) * p.capacityWh;
+}
+// Battery energy kept after a step: the step's own integration without a cell, the cell mirror with one.
+inline double batteryEnergyAfterStep(bool cellMode, double energyForStep, double stepEnergyWh)
+{
+    return cellMode ? energyForStep : stepEnergyWh;
+}
+
 // Fraction of the brake-pedal regeneration allowed at a pack SOC (energy fraction).
 inline double brakeRegenSocFactor(const EvParameters &p, double soc)
 {

@@ -109,7 +109,9 @@ def replay(src, dst, start_s=0.0, duration_s=None, clock=time.perf_counter, slee
               'replay_started_wall_time': dt.datetime.now().isoformat(timespec='seconds'),
               'start_s': start_s, 'note': 'recorded data re-timed to this PC clock; not a live bench'}
     (dst / MARKER).write_text(json.dumps(marker, indent=2), encoding='utf-8')
-    for rel in ('config.json', 'telemetry/vehicle_profile.json'):
+    # Run settings the dashboard reads (the vehicle profile and the receiver's scaling, for r / k_eff / E_virt).
+    for rel in ('config.json', 'telemetry/vehicle_profile.json', 'telemetry/scaling_config.json',
+                'telemetry/effective_current_config.json'):
         if (src / rel).exists():
             shutil.copy2(src / rel, dst / rel)
     paths = {'esp32': dst / 'esp32' / 'raw.log', 'control': dst / 'control.jsonl',

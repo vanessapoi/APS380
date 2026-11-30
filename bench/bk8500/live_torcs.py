@@ -109,8 +109,11 @@ def parse_args(argv=None):
     return args
 
 
-def prepare_launch_profile(mode, keyboard_profile=None):
-    """Reuse saved G29 preferences without calling its mutating setup helper."""
+def prepare_launch_profile(mode, keyboard_profile=None, ai_destination=None):
+    """Reuse saved G29 preferences without calling its mutating setup helper.
+
+    ai_destination (AI mode only): build the AI race profile there instead of .local (the saved G29
+    profile is still only read)."""
     saved = ROOT/'.local/tesla-profile'
     for name in ('drivers/human/human.xml', 'drivers/human/preferences.xml', 'config/raceman/practice.xml'):
         if not (saved/name).is_file():
@@ -121,7 +124,7 @@ def prepare_launch_profile(mode, keyboard_profile=None):
         return (prepare_keyboard(keyboard_config(keyboard_profile)) if keyboard_profile
                 else prepare_keyboard())
     if mode != 'ai': raise ValueError('No launch profile for '+mode)
-    local = ROOT/'.local/tesla-bk8500-ai-profile'
+    local = Path(ai_destination) if ai_destination is not None else ROOT/'.local/tesla-bk8500-ai-profile'
     prepare_profile(local, manual_profile=saved)
     return local
 

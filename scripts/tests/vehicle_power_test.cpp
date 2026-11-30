@@ -50,6 +50,37 @@ int main() {
     aps380_power::Limit b;b.enable();
     require(!b.receive("APS380POWER1 race 0 11 .5 1","race",12),"old timestamp rejected");
     require(!b.receive("APS380POWER1 race 1 13 .5 1","race",12),"future timestamp rejected");
+    // Version 2: the measured cell SOC travels with the fraction (cell-based battery state).
+    {
+        aps380_power::Limit c;c.enable();
+        require(c.receive("APS380POWER1 race 0 20 .6 1","race",20) && !c.socValid,"v1 still accepted, carries no SOC");
+        require(c.receive("APS380POWER2 race 1 20.02 .6 0 .4321","race",20.02),"v2 accepted");
+        require(c.socValid && c.soc==.4321 && c.socStamp==20.02 && c.apply(20.02)==.6,"v2 SOC kept, fraction unchanged");
+        require(!c.receive("APS380POWER2 race 1 20.03 .6 0 .30","race",20.03) && c.soc==.4321,"replayed SOC ignored");
+        require(!c.receive("APS380POWER2 race 2 20.0 .6 0 .30","race",20.4) && c.soc==.4321,"stale-timestamped SOC ignored");
+        aps380_power::Limit d;d.enable();
+        require(d.receive("APS380POWER2 race 0 30 .5 1 .5","race",30),"v2 initial reset");
+        require(d.apply(30.6)==0 && d.fault && std::string(d.status)=="FAULT_STALE","v2 keeps FAULT_STALE");
+        require(!d.receive("APS380POWER2 race 1 30.61 .5 0 .25","race",30.61) && d.apply(30.61)==0,"latched: no propulsion");
+        require(d.socValid && d.soc==.25,"latched: SOC still follows the latest valid measurement");
+        require(d.receive("APS380POWER2 race 2 30.62 .5 1 .24","race",30.62) && d.apply(30.62)==.5,"RESET POWER recovers v2");
+        for(const char *bad:{"nan","inf","-0.01","1.01","","0.5 junk"}) {
+            aps380_power::Limit e;e.enable();
+            std::string msg=std::string("APS380POWER2 race 0 40 .5 1 ")+bad;
+            require(!e.receive(msg,"race",40) && e.fault && !e.socValid && e.apply(40)==0,"invalid v2 SOC fails closed");
+        }
+        aps380_power::Limit f;f.enable();
+        require(!f.receive("APS380POWER3 race 0 50 .5 1 .5","race",50) && f.fault,"unknown version rejected");
+    }
+    {
+        // Cell mode needs both opt-ins; the SOC accessor is false without APS380_CELL_SOC=1.
+        _putenv_s("APS380_MOCK_POWER_LIMIT","1");_putenv_s("APS380_LIVE_PORT","");_putenv_s("APS380_CELL_SOC","");
+        aps380_live::init(1);double soc=-1;
+        require(!aps380_live::cellSocMode() && !aps380_live::batterySoc(0,soc),"cell mode off by default");
+        _putenv_s("APS380_CELL_SOC","1");_putenv_s("APS380_MOCK_POWER_LIMIT","");aps380_live::init(1);
+        require(!aps380_live::cellSocMode(),"cell mode requires the power limiter opt-in");
+        _putenv_s("APS380_CELL_SOC","");aps380_live::close();
+    }
     _putenv_s("APS380_MOCK_POWER_LIMIT","1");_putenv_s("APS380_LIVE_PORT","");
     aps380_live::init(1);
     require(aps380_live::propulsionLimit(0)==0,"explicit mode without a channel fails closed");
@@ -74,7 +105,24 @@ int main() {
     std::string bad="invalid";sendto(other,bad.c_str(),(int)bad.size(),0,(sockaddr*)&native,sizeof(native));
     Sleep(2);aps380_live::pollPower();
     require(aps380_live::propulsionLimit(0)==.2,"wrong UDP endpoint ignored");
-    closesocket(other);aps380_live::close();closesocket(peer);aps380_platform::cleanup();
+    closesocket(other);aps380_live::close();
+    // Cell mode over loopback: a v2 packet sets the battery SOC and the telemetry echoes it.
+    _putenv_s("APS380_CELL_SOC","1");aps380_live::init(1);aps380_live::send(0,"test");
+    len=sizeof(native);count=recvfrom(peer,packet,sizeof(packet),0,(sockaddr*)&native,&len);
+    require(count>0 && std::string(packet,count).find("\"cell_soc_mode\":true,\"battery_soc\":null")!=std::string::npos,
+            "echo before the first cell SOC is null");
+    command="APS380POWER2 "+aps380_live::streams[0].id+" 0 ";
+    sprintf(value,"%.9f .3 1 .1875",aps380_live::clockSeconds());command+=value;
+    sendto(peer,command.c_str(),(int)command.size(),0,(sockaddr*)&native,sizeof(native));
+    for(int i=0;i<20 && !aps380_live::streams[0].power.socValid;++i){aps380_live::pollPower();Sleep(1);}
+    double cell=-1;
+    require(aps380_live::cellSocMode() && aps380_live::batterySoc(0,cell) && cell==.1875,"v2 SOC reaches the simulator");
+    require(aps380_live::propulsionLimit(0)==.3,"v2 fraction applied");
+    aps380_live::send(0,"test");len=sizeof(native);count=recvfrom(peer,packet,sizeof(packet),0,(sockaddr*)&native,&len);
+    require(count>0 && std::string(packet,count).find("\"battery_soc\":0.187500000")!=std::string::npos,
+            "telemetry echoes the cell SOC used");
+    aps380_live::close();closesocket(peer);aps380_platform::cleanup();
+    _putenv_s("APS380_CELL_SOC","");
     _putenv_s("APS380_MOCK_POWER_LIMIT","");_putenv_s("APS380_LIVE_PORT","");
     std::cout<<checks<<" vehicle power checks passed\n";
 }

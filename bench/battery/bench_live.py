@@ -148,7 +148,10 @@ TELEMETRY_FIELDS = ('received_qpc_s', 'time_s', 'speed_mps', 'longitudinal_mps',
                     'sop_max_discharge_W', 'sop_max_discharge_A', 'sop_voltage_constraint_A',
                     'sop_soc_budget_constraint_A', 'sop_ocv_candidate_V', 'sop_model_valid', 'sop_reason',
                     'vehicle_limit_requested_fraction', 'vehicle_limit_applied_fraction', 'vehicle_limit_state',
-                    'vehicle_limit_error', 'demand_gain', 'bench_state', 'session_id', 'sequence', 'continuity_break')
+                    'vehicle_limit_error', 'demand_gain', 'bench_state', 'session_id', 'sequence', 'continuity_break',
+                    # unified battery SOC (--unified-soc): what the simulator reports it used, and the source
+                    'vehicle_limit_battery_soc', 'vehicle_limit_cell_soc_mode', 'vehicle_limit_soc_sent',
+                    'battery_state_source')
 
 
 class EnergyTotals:
@@ -650,7 +653,12 @@ class BenchLive:
                                        note='constant nominal voltage of the vehicle model, not a measurement'),
                    'pack_current_A': t('pack_current_A', 'A', 'simulated',
                                        note='pack power / nominal voltage; positive = discharge (TORCS sign)'),
-                   'pack_soc_simulated': t('soc', 'fraction', 'simulated', note='vehicle model pack, not the cell'),
+                   'pack_soc_simulated': t('soc', 'fraction', 'simulated',
+                                           note='TORCS vehicle battery SOC: the cell SOC in unified mode '
+                                                '(battery_state_source cell), else the independent pack model'),
+                   'battery_soc_torcs': t('vehicle_limit_battery_soc', 'fraction', 'estimate',
+                                          note='measured cell SOC that TORCS reports it used (unified mode)'),
+                   'battery_state_source': t('battery_state_source', '', 'computed'),
                    'gear': unavailable('', 'not in the TORCS telemetry')}
         state, regen_source, drive_note = classify_drive(tel, (self.vehicle_profile or {}).get('unvalidated'))
         direction = infer_direction(tel)
@@ -710,6 +718,8 @@ class BenchLive:
                 'device': cfg.get('device'), 'demand': cfg.get('demand'), 'demand_gain': cfg.get('demand_gain'),
                 'propulsion_feedback': cfg.get('propulsion_feedback'), 'started_wall_time': cfg.get('started_wall_time'),
                 'limits': cfg.get('limits'), 'run_changes': self.run_changes, 'now_host_s': now,
+                'power_ratio': cfg.get('power_ratio'), 'scaling': cfg.get('scaling'),
+                'unified_soc': bool(cfg.get('unified_soc')),
                 'clock': 'bench PC perf_counter; ages are valid only on the same PC'}
 
     def _health(self, now, lim):

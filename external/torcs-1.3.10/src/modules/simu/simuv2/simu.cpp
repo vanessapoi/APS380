@@ -395,7 +395,13 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 				brakeRegenRequest = aps380::rearFrictionRequestMotorNm(car->ctrl->brakeCmd, car->brkSyst.coeff,
 					SimBrakeRepartition(car), car->wheel[REAR_RGT].brake.coeff + car->wheel[REAR_LFT].brake.coeff,
 					car->transmission.curOverallRatio);
-			aps380::EvStep step = aps380::electricStep(e.ev, e.evEnergyWh, e.rads,
+			// Opt-in cell-based battery state (APS380_CELL_SOC=1): the latest valid measured cell SOC is the
+			// battery state for this step. Until the first cell SOC arrives the pack model is used (the
+			// limiter is WAITING then, so propulsion is zero anyway).
+			double cellSoc = 0.0;
+			const bool cellMode = aps380_live::batterySoc(ncar, cellSoc);
+			const double batteryEnergy = aps380::batteryEnergyForStep(e.ev, cellMode, cellSoc, e.evEnergyWh);
+			aps380::EvStep step = aps380::electricStep(e.ev, batteryEnergy, e.rads,
 				fabs(car->DynGC.vel.x), car->ctrl->accelCmd, active ? SimDeltaTime : 0.0, engaged, car->ctrl->brakeCmd,
                 aps380_live::propulsionLimit(ncar), brakeRegenRequest, car->transmission.gearbox.gear < 0);
 			e.evBrakeRegenTorque = step.brakeRegenTorque;
@@ -403,7 +409,9 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 			e.evPackPower = step.packPower;
 			e.evShaftPower = step.shaftPower;
 			if (active) {
-				e.evEnergyWh = step.energyWh;
+				// Cell mode: the step's energy result is discarded (no second integration of the cell); the
+				// battery energy mirrors the latest measured cell SOC.
+				e.evEnergyWh = aps380::batteryEnergyAfterStep(cellMode, batteryEnergy, step.energyWh);
 				e.evUsedWh += MAX(step.packPower, 0.0)*SimDeltaTime/3600.0;
 				e.evRecoveredWh += MAX(-step.packPower, 0.0)*SimDeltaTime/3600.0;
 			}
