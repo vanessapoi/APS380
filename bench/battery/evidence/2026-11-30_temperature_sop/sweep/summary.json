@@ -1,0 +1,259 @@
+{
+ "label": "LITERATURE-BASED CANDIDATE \u2014 NOT VALIDATED ON EVE INR18650/35V",
+ "power_ratio": 0.27,
+ "scaling": {
+  "power_ratio": 0.27,
+  "cell_energy_Wh": 12.775,
+  "pack_energy_Wh": 50000,
+  "energy_ratio": 0.00025550000000000003,
+  "k_eff_cell_W_per_pack_W": 6.898500000000002e-05,
+  "virtual_pack_energy_Wh": 185185.18518518517,
+  "cell_nominal_voltage_V": 3.65,
+  "cell_capacity_Ah": 3.5,
+  "examples_A": {
+   "pack_+50kW": -0.9450000000000003,
+   "pack_+100kW": -1.8900000000000006,
+   "pack_+220kW": -4.158000000000001,
+   "pack_-51kW": 0.9639000000000003
+  },
+  "definition": "I_req = -P_pack * k_eff / V_nominal; k_eff = r * E_cell / E_pack; E_virt = E_pack / r"
+ },
+ "model": {
+  "label": "LITERATURE-BASED CANDIDATE \u2014 NOT VALIDATED ON EVE INR18650/35V",
+  "model": "R(T) = R_fixed + R_cell,25 * k(T); k from Zatta et al. 2024 R_eff(T, dt) ratios",
+  "source_doi": "10.3390/batteries10070248",
+  "horizon_s": 10.0,
+  "cell_resistance_25C_ohm": 0.03,
+  "cell_resistance_basis": "ASSUMED by --candidate-cell-resistance-ohm 0.03 (not measured)",
+  "points_C": [
+   5,
+   25,
+   40
+  ],
+  "k_points": [
+   1.582491,
+   1.0,
+   0.744448
+  ],
+  "k_spread": [
+   [
+    1.3873,
+    1.7847
+   ],
+   [
+    1.0,
+    1.0
+   ],
+   [
+    0.6666,
+    0.8421
+   ]
+  ],
+  "supported_range_C": [
+   5,
+   40
+  ],
+  "temperature_stale_s": 2.0,
+  "outside_range": "not evaluated: SOP invalid, propulsion fraction 0 (no extrapolation)",
+  "config": "<repo>\\bench\\battery\\temperature_sop_candidate.json"
+ },
+ "sop_parameters": {
+  "r0_ohm": 0.1,
+  "r0_margin_ohm": 0.01,
+  "minimum_voltage_V": 3.0,
+  "maximum_discharge_A": 5.0,
+  "soc_budget_horizon_s": 10.0
+ },
+ "limited_threshold": 0.999,
+ "sensitivity": [
+  {
+   "cell_ohm": 0.02,
+   "temp_C": 5.0,
+   "k": 1.5824912438347962,
+   "r_effective_ohm": 0.11164982487669592,
+   "onset_soc": 0.395,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.763359433,
+   "fraction_soc25": 0.844520291,
+   "fraction_soc30": 0.914648419,
+   "fraction_soc35": 0.981122731,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.02,
+   "temp_C": 25.0,
+   "k": 1.0,
+   "r_effective_ohm": 0.1,
+   "onset_soc": 0.3225,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.844349626,
+   "fraction_soc25": 0.934106029,
+   "fraction_soc30": 0.993112062,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.02,
+   "temp_C": 40.0,
+   "k": 0.7444480041987385,
+   "r_effective_ohm": 0.09488896008397477,
+   "onset_soc": 0.2925,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.88555976,
+   "fraction_soc25": 0.979689821,
+   "fraction_soc30": 1.0,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.03,
+   "temp_C": 5.0,
+   "k": 1.5824912438347962,
+   "r_effective_ohm": 0.11747473731504389,
+   "onset_soc": 0.4275,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.728415563,
+   "fraction_soc25": 0.805867805,
+   "fraction_soc30": 0.872791453,
+   "fraction_soc35": 0.936228245,
+   "fraction_soc40": 0.991443775,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.03,
+   "temp_C": 25.0,
+   "k": 1.0,
+   "r_effective_ohm": 0.1,
+   "onset_soc": 0.3225,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.844349626,
+   "fraction_soc25": 0.934106029,
+   "fraction_soc30": 0.993112062,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.03,
+   "temp_C": 40.0,
+   "k": 0.7444480041987385,
+   "r_effective_ohm": 0.09233344012596216,
+   "onset_soc": 0.2775,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.907708505,
+   "fraction_soc25": 0.991547444,
+   "fraction_soc30": 1.0,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.045,
+   "temp_C": 5.0,
+   "k": 1.5824912438347962,
+   "r_effective_ohm": 0.12621210597256582,
+   "onset_soc": 0.4775,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.681603472,
+   "fraction_soc25": 0.754087516,
+   "fraction_soc30": 0.816718325,
+   "fraction_soc35": 0.876085943,
+   "fraction_soc40": 0.936417745,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.045,
+   "temp_C": 25.0,
+   "k": 1.0,
+   "r_effective_ohm": 0.1,
+   "onset_soc": 0.3225,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.844349626,
+   "fraction_soc25": 0.934106029,
+   "fraction_soc30": 0.993112062,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.045,
+   "temp_C": 40.0,
+   "k": 0.7444480041987385,
+   "r_effective_ohm": 0.08850016018894324,
+   "onset_soc": 0.255,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.943086502,
+   "fraction_soc25": 0.997874364,
+   "fraction_soc30": 1.0,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.07,
+   "temp_C": 5.0,
+   "k": 1.5824912438347962,
+   "r_effective_ohm": 0.14077438706843576,
+   "onset_soc": 0.5525,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.615640024,
+   "fraction_soc25": 0.681123323,
+   "fraction_soc30": 0.737705045,
+   "fraction_soc35": 0.791338746,
+   "fraction_soc40": 0.845843505,
+   "fraction_soc50": 0.964030936,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.07,
+   "temp_C": 25.0,
+   "k": 1.0,
+   "r_effective_ohm": 0.1,
+   "onset_soc": 0.3225,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.844349626,
+   "fraction_soc25": 0.934106029,
+   "fraction_soc30": 0.993112062,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  },
+  {
+   "cell_ohm": 0.07,
+   "temp_C": 40.0,
+   "k": 0.7444480041987385,
+   "r_effective_ohm": 0.0821113602939117,
+   "onset_soc": 0.2225,
+   "zero_fraction_at_or_below_soc": 0.12,
+   "fraction_soc20": 0.99196389,
+   "fraction_soc25": 1.0,
+   "fraction_soc30": 1.0,
+   "fraction_soc35": 1.0,
+   "fraction_soc40": 1.0,
+   "fraction_soc50": 1.0,
+   "fraction_soc80": 1.0
+  }
+ ],
+ "outside_range_checks": {
+  "4.9 C": "TEMPERATURE_OUTSIDE_LITERATURE_RANGE: temperature SOP candidate not evaluated (no substitute temperature)",
+  "40.1 C": "TEMPERATURE_OUTSIDE_LITERATURE_RANGE: temperature SOP candidate not evaluated (no substitute temperature)"
+ },
+ "figures": [
+  "fraction_vs_soc.png",
+  "sop_vs_soc.png",
+  "onset_vs_cell_share.png"
+ ]
+}

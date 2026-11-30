@@ -1,0 +1,193 @@
+{
+  "device": "mock",
+  "limits": {
+    "psu_nominal_A": 1.0,
+    "psu_max_A": 1.1,
+    "psu_on_min_A": 0.8,
+    "psu_off_max_A": 0.05,
+    "eload_max_A": 6.0,
+    "charge_max_A": 1.0,
+    "discharge_max_A": 5.0,
+    "v_min": 3.0,
+    "v_max": 4.18,
+    "current_tolerance_A": 0.05,
+    "kcl_tolerance_A": 0.1,
+    "kcl_cycles": 5,
+    "esp32_stale_s": 0.5,
+    "neutral_samples": 5,
+    "psu_off_samples": 5,
+    "disconnect_probe_samples": 5,
+    "slew_A_per_s": 5.0,
+    "startup_discharge_max_A": 1.1,
+    "startup_timeout_s": 180.0,
+    "neutral_band_A": 0.05,
+    "pre_connect_fraction": 0.95
+  },
+  "esp32_port": null,
+  "eload_port": null,
+  "eload_baud": 9600,
+  "command_hz": 20.0,
+  "demand": "torcs",
+  "torcs": "ai",
+  "keyboard_profile": null,
+  "demand_gain": 1.0,
+  "demand_stale_s": 0.5,
+  "cell_positive": "charging",
+  "propulsion_feedback": true,
+  "feedback": {
+    "soc_init": {
+      "method": "operator_asserted_soc",
+      "initial_soc": 0.8,
+      "initial_soc_argument": 0.8,
+      "qualification": "asserted",
+      "rest_evidence": null,
+      "rest_qualified": false,
+      "note": "Estimate only: no rest time, rest current or temperature check was made by the bench (cell_soc.RestEvidence is not applied). Use OCV CHECK during the run to compare."
+    },
+    "sop_config": "<repo>\\bench\\battery\\rint_sop_bench.json",
+    "sop_parameters": {
+      "r0_ohm": 0.1,
+      "minimum_voltage_V": 3.0,
+      "maximum_discharge_A": 5.0,
+      "capacity_Ah": 3.5,
+      "soc_reserve_fraction": 0.1,
+      "soc_budget_horizon_s": 10.0,
+      "temperature_min_C": 23.0,
+      "temperature_max_C": 27.0,
+      "ocv_margin_V": 0.05,
+      "r0_margin_ohm": 0.01,
+      "soc_margin_fraction": 0.02,
+      "parameter_status": "unvalidated_mock_assumptions"
+    },
+    "policy": {
+      "policy": "battery-bench-measured-rint",
+      "demand_gain": 1.0,
+      "sop_temperature_C": 25.0,
+      "r0_ohm": 0.1,
+      "minimum_voltage_V": 3.0,
+      "maximum_discharge_A": 5.0,
+      "capacity_Ah": 3.5,
+      "soc_reserve_fraction": 0.1,
+      "soc_source": "ESP32 measured cell current (Coulomb counting)",
+      "physical_safety_authorization": false,
+      "temperature_sop_candidate": {
+        "label": "LITERATURE-BASED CANDIDATE \u2014 NOT VALIDATED ON EVE INR18650/35V",
+        "model": "R(T) = R_fixed + R_cell,25 * k(T); k from Zatta et al. 2024 R_eff(T, dt) ratios",
+        "source_doi": "10.3390/batteries10070248",
+        "horizon_s": 10.0,
+        "cell_resistance_25C_ohm": 0.03,
+        "cell_resistance_basis": "ASSUMED, not measured. EVE INR18650/35V datasheet AC 1 kHz impedance <= 30 mOhm (an AC, ohmic-dominated value, not a DC resistance) times the comparable cells' R_eff(10 s, 25 C) / datasheet AC ratio of 1.00-1.11 (Zatta et al. 2024, P28A/P28B/P30B). The rest of the bench's measured 0.1 ohm (2026-11-25 dV/dI, cell + wiring + shunt + contacts) is treated as temperature-independent fixed resistance.",
+        "points_C": [
+          5,
+          25,
+          40
+        ],
+        "k_points": [
+          1.582491,
+          1.0,
+          0.744448
+        ],
+        "k_spread": [
+          [
+            1.3873,
+            1.7847
+          ],
+          [
+            1.0,
+            1.0
+          ],
+          [
+            0.6666,
+            0.8421
+          ]
+        ],
+        "supported_range_C": [
+          5,
+          40
+        ],
+        "temperature_stale_s": 2.0,
+        "outside_range": "not evaluated: SOP invalid, propulsion fraction 0 (no extrapolation)",
+        "config": "<repo>\\bench\\battery\\temperature_sop_candidate.json"
+      }
+    },
+    "observer_stale_s": 0.5
+  },
+  "control_log": {
+    "file": "control.jsonl",
+    "mode": "live_append_flush_per_event"
+  },
+  "ocv_check_policy": {
+    "rest_current_A": 0.01,
+    "min_rest_s": 60.0,
+    "reference_rest_s": 3600.0,
+    "settle_window_s": 30.0,
+    "settle_max_dv_V": 0.008,
+    "reference_temperature_C": 25.0,
+    "temperature_tolerance_C": 2.0,
+    "max_gap_s": 1.0,
+    "source": "ocv_reference"
+  },
+  "started_wall_time": "2026-11-30T03:18:24.531160",
+  "power_ratio": 0.27,
+  "scaling": {
+    "power_ratio": 0.27,
+    "cell_energy_Wh": 12.775,
+    "pack_energy_Wh": 50000,
+    "energy_ratio": 0.00025550000000000003,
+    "k_eff_cell_W_per_pack_W": 6.898500000000002e-05,
+    "virtual_pack_energy_Wh": 185185.18518518517,
+    "cell_nominal_voltage_V": 3.65,
+    "cell_capacity_Ah": 3.5,
+    "examples_A": {
+      "pack_+50kW": -0.9450000000000003,
+      "pack_+100kW": -1.8900000000000006,
+      "pack_+220kW": -4.158000000000001,
+      "pack_-51kW": 0.9639000000000003
+    },
+    "definition": "I_req = -P_pack * k_eff / V_nominal; k_eff = r * E_cell / E_pack; E_virt = E_pack / r"
+  },
+  "unified_soc": true,
+  "eload_readback": {
+    "enabled": false
+  },
+  "temperature_sop_candidate": {
+    "label": "LITERATURE-BASED CANDIDATE \u2014 NOT VALIDATED ON EVE INR18650/35V",
+    "model": "R(T) = R_fixed + R_cell,25 * k(T); k from Zatta et al. 2024 R_eff(T, dt) ratios",
+    "source_doi": "10.3390/batteries10070248",
+    "horizon_s": 10.0,
+    "cell_resistance_25C_ohm": 0.03,
+    "cell_resistance_basis": "ASSUMED, not measured. EVE INR18650/35V datasheet AC 1 kHz impedance <= 30 mOhm (an AC, ohmic-dominated value, not a DC resistance) times the comparable cells' R_eff(10 s, 25 C) / datasheet AC ratio of 1.00-1.11 (Zatta et al. 2024, P28A/P28B/P30B). The rest of the bench's measured 0.1 ohm (2026-11-25 dV/dI, cell + wiring + shunt + contacts) is treated as temperature-independent fixed resistance.",
+    "points_C": [
+      5,
+      25,
+      40
+    ],
+    "k_points": [
+      1.582491,
+      1.0,
+      0.744448
+    ],
+    "k_spread": [
+      [
+        1.3873,
+        1.7847
+      ],
+      [
+        1.0,
+        1.0
+      ],
+      [
+        0.6666,
+        0.8421
+      ]
+    ],
+    "supported_range_C": [
+      5,
+      40
+    ],
+    "temperature_stale_s": 2.0,
+    "outside_range": "not evaluated: SOP invalid, propulsion fraction 0 (no extrapolation)",
+    "config": "<repo>\\bench\\battery\\temperature_sop_candidate.json"
+  },
+  "mock_temperature_C": 5.0
+}

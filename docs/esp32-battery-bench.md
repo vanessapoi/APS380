@@ -44,7 +44,7 @@ Legend:
 | Firmware: cell-voltage alarms (UV/OV/not connected) | Experimental | Compiled and flashed; not triggered on hardware |
 | Firmware: temperature (MAX31865 + PT1000) | **Incomplete, disabled** | `ENABLE_RTD = false`; see Limitations |
 | Firmware: SIM mode | Incomplete | Never sent `SIM` to the board |
-| `esp32_monitor.py` listen-only monitor | Completed, Tested (HW) | 9 COM11 sessions (8 s–600 s, up to 1201 rows each) at 2 Hz and 10 Hz; 30 unit tests |
+| `esp32_monitor.py` listen-only monitor | Completed, Tested (HW) | 9 COM11 sessions (8 s–600 s, up to 1201 rows each) at 2 Hz and 10 Hz; 46 unit tests. Since 2026-11-30 the bench's session has no time limit (it previously stopped after 3600 s); unit tests only |
 | `esp32_plot.py` live plot (`--port` or `--follow-log`) | Completed, Tested (HW) | Used live during bench runs; 11 unit tests (with session following) |
 | `esp32_soc.py` display-only SOC/SOP | Experimental | Candidate OCV curve, assumed R0; display only |
 | `PCLogger.py` (teammate, unchanged) | Tested (HW), known issue | 60 s run, 120 rows at 2 Hz; CSV header is 17 columns but rows have 19 fields |
@@ -71,11 +71,15 @@ Legend:
 | Firmware sequence number / boot ID | Incomplete | A reboot shows only as `t_ms` restarting |
 | Unified battery SOC (`--unified-soc`) and one scaling (`--power-ratio`) | Experimental (unit tests + TORCS AI with the MOCK bench only) | Opt-in. Not used with the real cell: unified SOC and current tracking are validated with mock hardware only; higher-current behaviour is not validated on a real cell. See "Unified battery SOC and one pack-to-cell scaling" |
 | Three-page dashboard (`--layout 3page`) | Completed (Tk/model tests, 2026-11-25 replay, mock bench) | Not yet used beside a live hardware run; the two-page layout stays the default |
+| Temperature-dependent SOP, literature-based candidate (`--temperature-sop-candidate`) | Experimental: unit tests + TORCS E2E with the MOCK bench only; refused with `--device hardware` | LITERATURE-BASED CANDIDATE — NOT VALIDATED ON EVE INR18650/35V. See "Temperature-dependent SOP candidate (mock only)" |
+| Charge-side SOP and lift-off SOC taper (`--charge-sop`) | Experimental: unit tests + TORCS E2E with the MOCK bench only; refused with `--device hardware` | Caps TORCS regeneration so the charge request stays within the Rint voltage/current headroom. Not validated on the EVE cell. See "Charge-side SOP and lift-off SOC taper (mock only)" |
+| SOP limited to the run's stage limits | Completed (unit tests + TORCS E2E, mock) | `--discharge-max-A` / `--v-min` tighten the SOP; recorded in `config.json`. No change with the lab settings |
+| BK8500 measured-current readback vs ESP32 CH1 (`--eload-readback-hz`) | Experimental (unit tests + mock bench only) | Opt-in, off by default; analysis only, not a safety input. Not yet run with the BK8500. See "BK8500 measured-current readback" |
 
 ### Mock vs hardware evidence
 
-- **Automated tests (no hardware, no ports opened):** `bench/esp32` 41 tests, `bench/battery`
-  154 tests. They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
+- **Automated tests (no hardware, no ports opened):** `bench/esp32` 46 tests, `bench/battery`
+  265 tests (2026-11-30). They use text fixtures, a fake clock and `MockBench` (simulated PSU CV/CC,
   cell and e-load). Passing them does not show physical safety.
 - **Hardware runs (supervised, 2026-11-25):** real ESP32 (COM11), BK8500 at 38400 baud (COM10),
   a 1 A hand-set PSU and one 18650 cell. Logs stay in `.local/` and are not committed.
@@ -327,6 +331,11 @@ The input files are only read, and every output goes to a separate folder.
 & .\.venv-bench\Scripts\python.exe -B bench/battery/analyze_bench_run.py <run folder> --output-dir <folder> [--no-plots]
 ```
 
+Every `report.md` starts with the data source from `config.json`: `DEVICE: MOCK` (simulated bench;
+"simulated" replaces "measured" in the report, `summary.json` bases and figure legends), `DEVICE: HARDWARE`
+or `DEVICE: UNKNOWN`. Figure titles carry the same label; temperature-candidate and charge-SOP runs are
+marked and grouped apart in `runs_overview.csv`.
+
 **Inputs:**
 - `config.json`, `control.jsonl` (cycles, commands, events);
 - `esp32/raw.log` (parsed with `esp32_monitor.parse_line`) and `esp32/summary.json`;
@@ -442,8 +451,9 @@ It never opens a serial port, an instrument or a UDP socket, and never writes to
   - Kind is one of: `measured`, `mock`, `commanded`, `simulated`, `computed`, `estimate`,
     `not_available`.
   - Source is the ESP32 `raw.log`, the bench log, the TORCS telemetry or derived.
-- **Not recorded values stay `NOT AVAILABLE`:** temperature (RTD disabled), BK8500 and PSU
-  readback, and gear. Nothing is filled in for them.
+- **Not recorded values stay `NOT AVAILABLE`:** temperature (RTD disabled, faulted or outside
+  −20…80 °C), PSU readback, gear, and the BK8500 readback unless the run enabled
+  `--eload-readback-hz`. Nothing is filled in for them; a setpoint is never shown as a reading.
 - **Alignment:** requested/applied/measured current and the tracking error use the latest command
   "as of" the latest bench cycle, as in the offline analysis.
 - **`propulsion.limited_by`:** separates SOP limiting from the limiter state (`FAULT_STALE` /
@@ -713,8 +723,14 @@ The same read-only dashboard with a three-page layout for driving and the demo v
   measured − applied, applied − requested; delay estimate; metrics scope.
 - ESP32 sensing (CH1 e-load, CH2 PSU, CH3 cell, voltage, CH1 vs setpoint), KCL residual
   `I_PSU − I_e-load − I_cell`, pre-arm offsets.
-- Instruments: BK8500 setpoint (COMMANDED); BK8500 and PSU readback NOT AVAILABLE; PSU CC setting
-  from the run config (CONFIG: set by hand, not commanded).
+- Instruments: BK8500 setpoint (COMMANDED); BK8500 readback (MEASURED, or NOT AVAILABLE when the
+  run did not enable it); BK8500 − CH1 steady mean offset and RMSE with a status line (readback
+  state, steady and all-pair metrics, sign check); PSU CC setting from the run config (CONFIG: set by
+  hand, not commanded); PSU readback NOT AVAILABLE.
+- Graph: BK8500 − ESP32 CH1 [mA] per readback (steady pairs coloured, pairs during a setpoint change
+  grey), or a note that the run has no readback.
+- Page 1 also has a cell temperature graph that plots only valid sensor readings and otherwise reads
+  NOT AVAILABLE.
 - Data sources: age and LIVE / STALE / PLAYBACK of each stream, bytes skipped at open, invalid lines,
   reader errors.
 
@@ -791,13 +807,14 @@ CC-SOC is the single source of truth for the vehicle battery.
   about 32 % SOC (0.84 at 20 %, 0.73 at 15 %, 0 at the 12 % reserve).
 - Stale or invalid feedback: unchanged (`FAULT_STALE` after 0.5 s, `FAULT_INVALID`, `RESET POWER`).
   TORCS keeps the last valid SOC; propulsion is zero while latched.
-- Not covered: no charge-side SOP (lift-off regeneration is not SOC-tapered; start below about 90 %),
-  temperature is assumed, R0/OCV are unvalidated assumptions.
+- Not covered on hardware: the charge-side SOP (`--charge-sop`, mock only). Without it, full regeneration
+  (+0.96 A) predicts more than 4.18 V from about SOC 0.81 (Rint, candidate OCV), so regeneration tests on the
+  real bench should start below about 75 % SOC. Temperature is assumed, R0/OCV are unvalidated assumptions.
 
 **Checked in TORCS (AI driver + MOCK bench, 2026-11-30; no real cell):** TORCS `soc` = echo = observer SOC
 (difference ≤ 3×10⁻⁶) at initial SOC 0.80 / 0.15 / 0.95 / 0.50; propulsion fraction 0.73 at SOC 0.15 with
 motor torque = available × pedal × fraction (relative error < 10⁻⁶) and 0→30 km/h in 10.8 s instead of
-7.5 s; `FAULT_STALE` after `STOP` with the SOC held. Friction stop (brake 0.35, accelerator neutral):
+7.5 s (torque derating at launch, not the power ceiling; see `docs/rint-sop.md`); `FAULT_STALE` after `STOP` with the SOC held. Friction stop (brake 0.35, accelerator neutral):
 motor regeneration −35.17 Nm at cell SOC 0.50 and −14.26 Nm at 0.95 (taper 0.405 → 14.25 Nm expected),
 same stop time (4.08 s, friction makes up the difference). With the options off, the 11/25 path
 (`--demand-gain 4.5`, independent pack model) runs unchanged.
@@ -910,6 +927,153 @@ A chain is never shown as verified across a run without a CC-SOC that connected 
   assumption accumulate along the chain, so `OCV CHECK` comparisons remain necessary.
 - Charge between runs and before the bench starts is unknown.
 - Older runs (before this feature) have no `SOC_FINAL` and cannot be continued.
+
+## Charge-side SOP and lift-off SOC taper (mock only)
+
+**Mock/simulation only; not validated on the EVE cell; refused with `--device hardware` until reviewed.**
+`--charge-sop` (needs `--propulsion-feedback`) adds a Rint charge limit to the propulsion feedback: the charge
+current that keeps OCV + I x R below V_max with the discharge SOP's margins, I_chg = min(I_max, voltage
+ceiling, SOC headroom), with I_max = min(1 A, `--charge-max-A`) and V_max = min(4.18 V, `--v-max`). It is sent
+to TORCS as a charge availability (APS380POWER3/4, `APS380_CHARGE_LIMIT=1`) that caps the regeneration shaft
+power of lift-off and brake-pedal regeneration alike; when the feedback is not ACTIVE no regeneration is
+allowed. Equations, mapping and assumptions: `docs/rint-sop.md` ("Charge-side SOP"). The lift-off
+regeneration now also follows the existing 0.90-0.98 SOC taper (independent of `--charge-sop`).
+
+Run (mock bench + TORCS AI):
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/battery_bench.py --device mock --demand torcs --torcs ai `
+  --power-ratio 0.27 --propulsion-feedback --unified-soc --initial-soc 0.80 --charge-sop `
+  --torcs-profile-dir <scratch folder> --command-hz 20 --discharge-max-A 5 --charge-max-A 1 --eload-max-A 6
+```
+
+Results (2026-11-30, simulation and mock only):
+
+- **TORCS E2E (mock bench, 2026-11-30), r = 0.27, unified SOC, 1 A charge stage.** A straight-line test driver
+  (scratch, not committed) accelerated to 100 km/h, then released the accelerator (lift-off) or released it and
+  braked at 0.35 until stopped. MockBench does not model the OCV, so the terminal voltage below is the Rint
+  prediction OCV(SOC) + I x 0.1 ohm on the candidate curve, from the logged charge request.
+
+  | Scenario | SOC | Charge SOP | Allowed I | Max charge request | Max regen | Predicted V max | Stop from 100 km/h |
+  |---|---|---|---|---|---|---|---|
+  | brake 0.35 | 0.50 | on / off | 1.00 A / – | 0.958 / 0.958 A | 60.0 / 60.0 kW | 3.90 / 3.90 V | 129.40 / 129.43 m |
+  | brake 0.35 | 0.80 | on / off | 0.394 A / – | **0.394** / 0.958 A | 24.9 / 60.0 kW | **4.11** / 4.17 V | 163.4 / 129.4 m |
+  | brake 0.35 | 0.95 | on / off | 0 / – | **0** / 0.535 A | 0.35 / 33.7 kW | **4.16** (OCV) / **4.21** V | 243.2 / 181.8 m |
+  | lift-off | 0.50 | on | 1.00 A | 0.958 A | 60.0 kW | 3.90 V | 222.75 m (off at 0.80: 222.76 m) |
+  | lift-off | 0.80 | on / off | 0.392 A / – | **0.394** / 0.958 A | 24.9 / 60.0 kW | **4.11** / 4.17 V | 365.8 / 222.8 m |
+  | lift-off | 0.95 | on / off | 0 / – | **0** / 0.373 A | 0.35 / 23.6 kW | **4.16** (OCV) / 4.19 V | 1330 / 480 m |
+
+  - With the charge SOP on, every regenerating sample's charge request stayed at the allowed current (largest
+    excess 2e-5 A, one 20 ms packet of SOC lag); the recovered power sat exactly at the native cap
+    (charge availability x 60 kW). Where the SOP does not bind (SOC 0.50) the run equals the OFF run.
+  - Without it, SOC 0.95 regeneration predicts 4.19-4.21 V: the lift-off/brake SOC taper alone does not keep
+    the cell below 4.18 V; at 0.80 the 4.17 V prediction leaves no margin.
+  - **Deceleration changes.** Friction braking is unchanged (the pedal's friction request and the existing
+    compensation of the brake-pedal regeneration share), but the removed **lift-off** regeneration is not
+    replaced by friction. With the brake at 0.35 the stop from 100 km/h grew from 129 m to 163 m at SOC 0.80
+    and 243 m at 0.95 (charge SOP on), and to 182 m at 0.95 with only the lift-off taper. A real EV at a full
+    battery also loses lift-off regeneration; blending friction for that shortfall is not implemented.
+  - Discharge side unchanged: AI runs at SOC 0.25 with the charge SOP on gave propulsion fraction 0.934 (same as
+    before); the AI runs (SOC 0.50/0.80/0.95, 120 s) braked too little to exercise regeneration.
+
+Relation to the open safety items: the charge SOP runs only while the bench is RUNNING with fresh ESP32 data,
+and it limits what TORCS asks for, not what the e-load holds. It does not address the e-load keeping its
+last setpoint after an ESP32 loss (limitation 3) or the program exit path; both remain open.
+
+## Temperature-dependent SOP candidate (mock only)
+
+**LITERATURE-BASED CANDIDATE — NOT VALIDATED ON EVE INR18650/35V.** Opt-in and refused with `--device
+hardware`: it is not connected to physical battery control. The model and its sources are in
+`docs/rint-sop.md` ("Literature-based temperature candidate").
+
+- R(T) = R_fixed + R_cell,25 · k(T) in the Rint SOP; k(5 C) = 1.58, k(25 C) = 1, k(40 C) = 0.74 from Zatta et
+  al., Batteries 2024, 10, 248 (four comparable NMC 18650 cells, not the EVE cell); supported 5–40 C.
+- R_cell,25 = 30 mΩ of the 0.1 Ω bench R0 is an assumption (`--candidate-cell-resistance-ohm` changes it);
+  wiring, shunt and contacts stay fixed. At 25 C the SOP equals the existing one.
+- The temperature is injected on the mock bench (`--mock-temperature-C`, console `MOCK TEMP <C>|NAN|FAULT|OK`)
+  and shown as INJECTED (MOCK). An unusable temperature (NaN, RTD fault flag, older than 2 s, outside 5–40 C)
+  makes the SOP invalid with its reason: no substitute temperature, fraction 0, FAULT_STALE, then RESET POWER.
+
+Run (mock bench + TORCS AI, scratch AI profile):
+
+```
+& .\.venv-bench\Scripts\python.exe -B bench/battery/battery_bench.py --device mock --demand torcs --torcs ai `
+  --power-ratio 0.27 --propulsion-feedback --unified-soc --initial-soc 0.25 `
+  --temperature-sop-candidate --mock-temperature-C 5 --torcs-profile-dir <scratch folder> `
+  --command-hz 20 --discharge-max-A 5 --charge-max-A 1 --eload-max-A 6 --slew-A-per-s 5
+```
+
+Results (2026-11-30, simulation and mock only):
+
+- **TORCS E2E (mock bench + TORCS AI, scratch profiles, 2026-11-30), r = 0.27, unified SOC, assumed cell
+  share 30 mΩ.** TORCS motor torque equalled available x pedal x applied fraction in every run (median and
+  p95 relative error 0.0000).
+
+  | SOC | Injected T | R_eff | Cell SOP | Fraction | Binding | AI launch 0→30 km/h | Full pedal 35→95 km/h |
+  |---|---|---|---|---|---|---|---|
+  | 25 % | 5 C | 117.5 mΩ | 12.2 W | 0.806 | voltage floor | 9.60 s | 4.20 s |
+  | 25 % | 25 C | 100.0 mΩ | 14.2 W | 0.934 | voltage floor | 8.14 s | 3.63 s |
+  | 25 % | 40 C | 92.3 mΩ | 15.0 W | 0.992 | current ceiling | 7.62 s | 3.43 s |
+  | 25 % | candidate OFF | 100 mΩ | 14.2 W | 0.934 | – | 8.16 s | 3.63 s |
+  | 30 % | 5 / 25 / 40 C | 117.5 / 100 / 92.3 mΩ | 13.2 / 15.1 / 15.3 W | 0.873 / 0.993 / 1.000 | – | 8.78 / 7.62 / 7.56 s | – |
+  | 80 % | 5 / 25 / 40 C | – | 16.9–17.5 W | 1.000 | current ceiling | 7.54 s (all) | 3.40 s (5 and 25 C) |
+
+  - The AI launch used about 24 % pedal. The full-pedal runs used a scratch test driver (accelCmd = 1.0 from
+    30 to 100 km/h on a long straight; not committed): pedal 1.000 in all 200–248 samples, maximum motor
+    power = fraction x 202 kW, torque / (available x fraction) = 1.0000 ± 6e-8. A fully pressed accelerator
+    does not bypass the limit.
+  - Launch and part-pedal time differences come from the native **torque derating** (the fraction scales
+    the pedal torque at every speed), not from reaching the cell's maximum-power ceiling: at launch the
+    motor power is far below fraction x 202 kW. See `docs/rint-sop.md` ("Torque derating, not a
+    maximum-power cap").
+  - A 25 → 5 C switch changed the fraction (0.993 → 0.873) without a latch. NaN or an RTD fault flag cut propulsion to 0
+    (FAULT_STALE within 0.5 s); after a valid temperature, RESET POWER restored it.
+
+Offline sweep: `bench/battery/temperature_sop_sweep.py --output-dir <dir>` (fraction and SOP vs SOC at 5/25/40 C,
+onset vs assumed cell share). Preserved outputs: `bench/battery/evidence/2026-11-30_temperature_sop/` (summaries,
+figures) and, outside the repository, `APS380-main/artifacts/2026-11-30_software_validation/` (all raw run
+folders, SHA-256 manifests).
+
+## BK8500 measured-current readback
+
+Optional (`--eload-readback-hz`, default 0 = off): the bench polls the BK8500's own measured
+current and logs it as `eload_readback` records in `control.jsonl`, so the e-load branch has two
+measurements: the BK8500 and ESP32 CH1. It exists for analysis only. **It is not a safety
+mechanism**: control and safety never read it, and it changes nothing in the e-load command path.
+
+- **Scheduling:** one 0x5F query per poll, no retry. In RUNNING a query starts only if the time left
+  before the next scheduled e-load command is longer than the expected query time, and the serial
+  timeout is capped to that slot (at most 0.1 s). Polled in RUNNING, DISARMED and OFF; never in
+  STARTING or SAFE_HOLD, where the e-load follows each ESP32 sample.
+- **What it can delay:** the bench loop is single-threaded, so an ESP32 sample that arrives during a
+  query is checked when the query returns: at most one slot (under one command period, 50 ms at
+  20 Hz; the ESP32 stale limit is 0.5 s). E-load commands keep their schedule.
+- **Self-stop:** a timed-out query (its late reply could reach the next command), three consecutive
+  errors, or three commands made late stop the readback for the rest of the run
+  (`ELOAD_READBACK_DISABLED`, with the reason). The run continues unchanged.
+- **Serial budget:** commands + readbacks may use at most half of the line time and the readback
+  rate at most half of `--command-hz` (≤ 10 Hz). With `--command-hz 20` this needs
+  `--eload-baud 38400`; the 9600 default is refused.
+- **Signs and time:** both readings are positive for current into the e-load;
+  difference = BK8500 − CH1. A readback is stamped at the midpoint of its query (± query time / 2)
+  and paired with the nearest ESP32 sample within 75 ms. Steady pairs (setpoint unchanged for 0.5 s)
+  carry the offset statements; other pairs also contain timing differences.
+- **Outputs:** live (`bench_live` `readback` group; Page 3 rows and graph), `bench_validation`
+  (`bk8500_vs_ch1`), and the offline analysis (`instrument_readback` in `summary.json`,
+  `readback_pairs.csv`, `readback_vs_ch1.png`, a line in `report.md`). Runs without readback say
+  so; the commanded setpoint is never used in its place.
+- **Status:** unit tests and mock bench runs only. With readback at 5 Hz the mock bench had the same
+  command intervals as without it (median 49.1 ms, max 55.1 vs 54.8 ms). **Not yet run with the
+  BK8500**: its real query time, its sampling inside a query and the agreement with CH1 are unknown.
+  Neither instrument is a calibrated reference, so the difference is agreement, not absolute error.
+
+Example (supervised hardware run, readback at 5 Hz; everything else as below):
+
+```
+... --eload-baud 38400 --command-hz 20 --eload-readback-hz 5 ...
+```
+
+Check `STATUS` (readback counts, max query time, STOPPED reason) during the first minutes.
 
 ## Running
 

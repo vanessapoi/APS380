@@ -122,20 +122,67 @@ P_motor_allowable = clamp(eta_drive*(P_pack_allowable - P_aux), 0, P_motor_rated
 availability = P_motor_allowable / P_motor_rated
 ```
 
-Currently k = 3.65*3.5/50000*0.06 = 1.533e-5, eta_drive=0.92,
-P_aux=300 W and P_motor_rated=202000 W. These are the exact existing simulation
+k comes from the receiver's own scaling: k = 3.65*3.5/50000*0.06 = 1.533e-5 on the legacy gain path
+(the bench then divides the SOP by `--demand-gain`), and k = 3.65*3.5/50000*0.27 = 6.8985e-5 with
+`--power-ratio 0.27`. eta_drive=0.92, P_aux=300 W and P_motor_rated=202000 W. These are the exact existing simulation
 choices, not validated Tesla efficiencies or a real cell series/parallel count.
 The adapter calls existing `scale_to_cell(1)` to obtain k rather than duplicating
 or changing its signs/calculations. Protocol fractions round down to nine decimal
 places so formatting cannot increase this ceiling.
 
-The existing native fraction scales the entire positive torque/power envelope,
-therefore delivered motor power stays below this ceiling at all positive RPM.
-It can be conservative at low RPM; it is not a new constant-power torque law.
+### Torque derating, not a maximum-power cap (intentional)
+
+The availability above is computed as a power ceiling (P_motor_allowable / P_motor_rated), but the
+native limiter applies it as a **torque scale**: `aps380_ev.h` multiplies the pedal-mapped torque by
+the fraction at every speed,
+
+```
+T = T_available(omega) * pedal * f            (implemented: torque derating)
+T = min(T_available(omega) * pedal, f * P_motor_rated / omega)   (a true power cap: NOT implemented)
+```
+
+Delivered motor power therefore never exceeds f * P_motor_rated, so the SOP ceiling is respected, but
+the car is also derated where the requested power is far below that ceiling: at launch and low speed
+(power ~ 0), and at part pedal. This is a deliberate, conservative choice that makes the battery
+state visible in vehicle performance; it was kept unchanged on 2026-11-30.
+
+Consequences for reading results:
+- Acceleration differences at launch or part pedal (for example the 2026-11-30 AI launch 0-30 km/h at
+  SOC 25 %: 9.60 s at 5 C vs 8.14 s at 25 C, about 24 % pedal) come from the torque derating. They do
+  **not** show that the cell's maximum-power ceiling was reached: at launch the motor power is far
+  below f x 202 kW.
+- Only at full pedal above the motor base speed (202 kW / 404 Nm = 500 rad/s, about 66 km/h with the
+  9:1 reducer) do derating and a power cap give the same torque. The full-pedal 35->95 km/h runs
+  confirm the ceiling (maximum power = f x 202 kW) but their time also includes the derated
+  constant-torque part below about 66 km/h.
+
+A physically accurate power cap would need (not implemented in this task):
+1. `aps380_ev.h`: replace the multiplication by `torque = min(torque, f * maxPower / max(w, 1))`
+   (keeping the torque rating, the top-speed taper and the energy guard); decide the behaviour near
+   standstill, where the cap is not binding.
+2. The fraction keeps its meaning (allowed motor power / rated power), so the protocol and the
+   Python mapping need no change; the HUD/GUI wording "availability" would mean "power ceiling".
+3. Tests that pin the scaling semantics would change: `vehicle_power_test.cpp` (launch torque scales
+   with the fraction), `scripts/validate_vehicle_power.py` (launch speed ordering 100 > 70 > 50 > 20 %)
+   and the E2E evidence of 2026-11-30.
+4. With a cap the SOP binds at part pedal less often; the forward demand's 3.65 V basis versus the
+   SOP's terminal voltage (a few percent) would then matter more and should be revisited.
+5. New TORCS/mock E2E runs, then hardware runs.
+
 Dividing by already-derated delivered power would instead produce an unstable
 feedback ratio. Requested unlimited motor power is reconstructed using the
 existing torque envelope/pedal law, with braking and speed constraints; actual
 delivered motor power remains separately logged.
+
+### Bench stage limits (2026-11-30)
+
+`battery_bench.py` uses the tighter of `rint_sop_bench.json` and the run's stage limits:
+`maximum_discharge_A = min(SOP file, --discharge-max-A)` and
+`minimum_voltage_V = max(SOP file, --v-min)` (`battery_feedback.constrain_to_bench`). With the lab
+settings (5 A, 3.0 V) nothing changes. With a low-current stage (for example the default 0.5 A) the
+SOP, and with it the TORCS availability, is limited to what that stage lets the cell supply, so the
+vehicle cannot use power the bench never draws. `config.json` records the configured and effective
+values (`feedback.sop_runtime_constraints`); the console prints any tightening.
 
 If SOP cannot cover scaled auxiliary load, propulsion is zero and that condition
 is flagged. Native auxiliaries are not switched off, so total pack draw cannot
@@ -179,6 +226,132 @@ The supplied mock cell SOC/temperature are held inputs, not fresh physical
 measurements or a new online SOC observer. Before measured state integration,
 add measurement age/quality checks and independently validate the existing SOC
 counter and voltage/current/temperature acquisition chain.
+
+## Literature-based temperature candidate (Mock/simulation only)
+
+**LITERATURE-BASED CANDIDATE — NOT VALIDATED ON EVE INR18650/35V.** Opt-in
+(`battery_bench.py --device mock ... --temperature-sop-candidate --mock-temperature-C <C>`); refused with
+`--device hardware`. Without it the SOP is exactly the model above (25 C, fixed R0).
+
+**Source.** Zatta, De Cesaro, Dal Cin, Carraro, Cristofoli, Trovò, Lazzaretto, Guarnieri, *Holistic Testing
+and Characterization of Commercial 18650 Lithium-Ion Cells*, Batteries 2024, 10, 248,
+[doi:10.3390/batteries10070248](https://doi.org/10.3390/batteries10070248) (CC BY 4.0). Appendix A, Tables A1–A4
+give second-order RC ECM parameters (Rs, R1, C1, R2, C2) from GITT (2C discharge pulses of 72 s, or 180 s at
+25–75 % SoC, 1 h rest) at 5, 25 and 40 C and SoC 0.1–0.9 for four NMC 18650 cells: Molicel P28A, P28B, P30B and
+Sony/Murata VTC5D. **None of them is the EVE INR18650/35V.** The discharge columns are transcribed in
+`bench/battery/zatta2024_ecm_discharge.json` (108 rows). They were taken from the published PDF's text layer
+and checked for row structure (108/108 rows; Rs falls with temperature in all 36 cell/SoC rows) and against
+spot values; the publisher's HTML page was not reachable (HTTP 403) for a second comparison. Table A2 prints
+C1 = "12,08" for P28B, 5 C, SoC 0.3; that row is flagged and left out of the statistics.
+
+**Model.**
+
+```text
+R_eff(T, dt) = Rs + R1 (1 - exp(-dt / (R1 C1))) + R2 (1 - exp(-dt / (R2 C2)))   (2RC, constant-current pulse)
+k(T)         = median over cells and SoC 0.2-0.8 of R_eff(T, dt) / R_eff(25 C, dt)
+R(T)         = R_fixed + R_cell,25 * k(T),       R_fixed = R0 - R_cell,25
+I_V = max(0, (V_g - V_min) / (R(T) + dR)),  then the unchanged Rint SOP and vehicle mapping
+```
+
+- **Horizon dt = 10 s**, the existing `soc_budget_horizon_s`. The literature time constants are tau1 =
+  R1·C1 ≈ 17–23 s (median) and tau2 = R2·C2 ≈ 270–500 s, so at 10 s about 35–45 % of R1 has built up and R2
+  adds about 2 % to R_eff. k hardly depends on dt within seconds to a minute: k(5 C) = 1.58–1.66 and k(40 C) = 0.74–0.77 for
+  dt = 0.1–60 s. Only the fully settled DC value (Rs + R1 + R2, dt → ∞, minutes) would give a larger k(5 C) of
+  about 1.9, which does not apply to accelerations of a few seconds.
+- **k(5 C) = 1.58** (per-row range 1.39–1.79), **k(25 C) = 1**, **k(40 C) = 0.74** (0.67–0.84). Between them,
+  ln k is linear in 1/T (Arrhenius form; the 5 C fit predicts the 40 C ratio within the spread).
+- **Supported range 5–40 C** (the tabulated temperatures). Outside it the candidate is not evaluated (no
+  extrapolation): the SOP is invalid and the propulsion fraction is 0. There is no other cut-off.
+- **Cell share R_cell,25 = 30 mΩ: an ASSUMPTION, not a measurement.** The bench R0 of 0.1 Ω was measured on the
+  bench (dV/dI, 2026-11-25) and includes wiring, shunt and contacts, which do not depend on the cell
+  temperature. The EVE datasheet gives AC 1 kHz impedance ≤ 30 mΩ, which is an ohmic-dominated AC value, not a
+  DC resistance. For the comparable cells, R_eff(10 s, 25 C) is 1.00–1.11 × their datasheet AC value; the
+  default 30 mΩ applies that relation. `--candidate-cell-resistance-ohm` changes it; the sweep compares
+  20–70 mΩ.
+- At 25 C the result equals the existing SOP for any cell share.
+- OCV(SOC) stays the 25 C candidate curve; its temperature dependence is not modelled.
+- **Temperature input:** the latest sample's temperature, used only when finite, without an RTD fault flag and
+  no older than 2 s. Otherwise the SOP is invalid with the reason (TEMPERATURE_NAN, TEMPERATURE_SENSOR_FAULT,
+  TEMPERATURE_STALE, TEMPERATURE_OUTSIDE_LITERATURE_RANGE) and **no other temperature is substituted**. As for
+  any invalid SOP model, `PowerFeedback` stops sending, the native limiter latches `FAULT_STALE`, and
+  `RESET POWER` is needed once the input is valid again.
+- **Mock/simulation only.** The injected temperature (`--mock-temperature-C`, `MOCK TEMP <C>|NAN|FAULT|OK`) is
+  a simulation input, labelled INJECTED (MOCK) in the dashboard. It is not a hardware temperature
+  protection and does not touch the bench safety logic.
+
+`bench/battery/temperature_sop_sweep.py --output-dir <dir>` evaluates the same policy code over SOC,
+temperature and cell share and writes CSV, `summary.json` and figures.
+
+## Charge-side SOP (regeneration headroom; Mock/simulation only)
+
+`aps380_torcs_starter/charge_sop.py`, `bench/battery/charge_sop_bench.json`, opt-in
+`battery_bench.py --charge-sop` (refused with `--device hardware` until reviewed). Status: implemented,
+unit-tested, TORCS E2E with the mock bench; **not validated on the EVE cell or the physical bench**.
+
+Equations (cell current charging-positive, the discharge SOP's own R0, margins, capacity, horizon and
+assumed temperature range):
+
+```
+z_g     = min(1, z + dz)                       dz = soc_margin_fraction (0.02)
+OCV_g   = OCV(z_g) + dV                        dV = ocv_margin_V (0.05 V)
+R_g     = R0 + dR                              0.1 + 0.01 ohm
+I_V     = max(0, (V_max - OCV_g) / R_g)        voltage ceiling: OCV + I*R <= V_max while charging
+I_SOC   = max(0, 3600*C*(z_max - z_g) / t_h)   SOC headroom over the 10 s horizon (z_max = 1.0)
+I_chg   = min(I_max, I_V, I_SOC)               0 outside the assumed temperature range
+P_chg   = (OCV_g + I_chg*R_g) * I_chg          guarded terminal power (reported)
+```
+
+The guard moves the OCV **up** (higher SOC, +dV) because a higher OCV leaves less charging headroom.
+At the allowed current the Rint terminal voltage OCV(z) + I*R0 stays at least 0.05 V below V_max
+(checked over SOC 0-1 by `test_charge_sop.py`).
+
+Runtime limits: I_max = min(1.0 A, `--charge-max-A`), V_max = min(4.18 V, `--v-max`). 4.18 V is the
+bench's existing cell overvoltage fault limit and the PSU's voltage limit; no threshold was changed.
+
+| SOC | 0.60 | 0.70 | 0.72 | 0.75 | 0.80 | 0.85 | 0.87 | >= 0.88 |
+|---|---|---|---|---|---|---|---|---|
+| I_chg (A), 1 A stage | 1.00 | 1.00 | 0.91 | 0.70 | 0.39 | 0.12 | 0.02 | 0 |
+| binding | current | current | voltage | voltage | voltage | voltage | voltage | voltage |
+
+Full lift-off/brake regeneration at r = 0.27 requests about +0.96 A, so the charge SOP starts to limit
+regeneration near SOC 0.72 and removes it by about 0.88 (with these unvalidated parameters).
+
+Mapping to TORCS (`charge_sop.regen_vehicle_mapping`). The forward demand is
+`I_request = k * P_pack_charge / V_nom` (`cell_scaling.scale_to_cell`, V_nom = 3.65 V), and the native
+pack power while regenerating is `P_pack = -P_shaft_recovered * eta_regen + P_aux`. The inverse is done
+in current with the same V_nom, so the request equals I_chg at the cap (a terminal-power inverse would
+let the request exceed I_chg because V_terminal > V_nom while charging):
+
+```
+P_shaft_max  = (I_chg * V_nom / k + P_aux) / eta_regen            eta_regen 0.85, P_aux 300 W
+charge_frac  = min(1, P_shaft_max / P_regen_cap)                   P_regen_cap 60 kW (native)
+```
+
+Native side (`aps380_ev.h`, `aps380_power_limit.h`, `aps380_live.h`, `APS380_CHARGE_LIMIT=1` set by the
+bench): packets `APS380POWER3` / `APS380POWER4` (with the cell SOC) carry `charge_frac`; it is accepted,
+expires (0.5 s) and latches with the propulsion fraction. The recovered shaft power of every
+regenerating case (lift-off, brake pedal, rolling backwards) is capped at `charge_frac * 60 kW`;
+lift-off keeps priority and the brake-pedal share that is removed goes back to friction (the existing
+compensation uses the applied, not the requested, regeneration), so total braking is unchanged. While
+the feedback is not ACTIVE (waiting, stale, invalid) the applied charge availability is 0: no
+regeneration, friction only. Without `APS380_CHARGE_LIMIT` the native code accepts only versions 1/2
+and regeneration is unchanged (charge availability 1).
+
+Lift-off SOC taper: the existing brake-regen SOC band (0.90-0.98) now also tapers lift-off
+regeneration (`lift off regen soc taper`, default `yes`; struct default off so earlier unit tests are
+unchanged). It uses the same battery SOC as the brake taper: the vehicle model, or the measured cell
+SOC with unified SOC. The thresholds were not changed. With the charge SOP on, the voltage ceiling
+binds first (from about 0.72); the taper still matters when the charge SOP is off.
+
+Assumptions and limitations:
+- Same unvalidated R0 (a 0.07-0.72 A **charging** dV/dI with wiring), OCV curve (25 C candidate) and
+  margins as the discharge SOP; no RC overpotential, no OCV hysteresis, no temperature dependence (the
+  temperature candidate is not applied to charging).
+- The real PSU's CC/CV behaviour is not modelled: MockBench treats the PSU as an ideal 1 A source while
+  the cell is connected. On hardware the PSU voltage setting may limit charging before this SOP does.
+- The 4.18 V ceiling is the bench fault limit, not a cell rating; the EVE datasheet charge voltage
+  (4.2 V) is not used to loosen it.
+- Software limit only; not physical protection.
 
 ## Validation and lab work still required
 
