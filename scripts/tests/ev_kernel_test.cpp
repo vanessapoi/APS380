@@ -624,6 +624,87 @@ static int cellSocChecks(const aps380::EvParameters &legacy)
     return failures ? 1 : 0;
 }
 
+// Charge availability (charge-side SOP, APS380_CHARGE_LIMIT=1) and the lift-off SOC taper.
+static int chargeChecks(const aps380::EvParameters &legacy)
+{
+    const int checksBefore = checks, failedBefore = failures;
+    aps380::EvParameters p = legacy;
+    p.brakeRegenMaxTorque = 100.0;
+    p.brakeRegenSocTaperStart = .90;
+    p.brakeRegenSocTaperEnd = .98;
+    // Charge availability 1 (the default) is the original model in every regenerating case.
+    for (double soc : {.5, .95}) {
+        const double e = soc * p.capacityWh;
+        const auto a = aps380::electricStep(p, e, 1000, 35, 0, .002, true);
+        const auto b = aps380::electricStep(p, e, 1000, 35, 0, .002, true, 0, 1.0, 0, false, 1.0);
+        const auto c = aps380::electricStep(p, e, 200, 10, 0, .002, true, .5, 1.0, 100, false);
+        const auto d = aps380::electricStep(p, e, 200, 10, 0, .002, true, .5, 1.0, 100, false, 1.0);
+        check(a.torque == b.torque && a.packPower == b.packPower && a.energyWh == b.energyWh,
+              "charge 1: lift-off identical to the default");
+        check(c.torque == d.torque && c.brakeRegenTorque == d.brakeRegenTorque && c.packPower == d.packPower,
+              "charge 1: brake regeneration identical to the default");
+    }
+    // Lift-off at 1000 rad/s normally recovers the 60 kW cap; charge availability scales that cap.
+    for (double f : {.75, .5, .25}) {
+        const auto r = aps380::electricStep(p, 25000, 1000, 35, 0, .002, true, 0, 1.0, 0, false, f);
+        check(near(r.shaftPower, -60000 * f, 1e-6), "lift-off recovered power capped at f x 60 kW");
+        check(near(r.packPower, -60000 * f * .85 + 300, 1e-6), "pack charge follows the capped shaft power");
+        check(r.energyWh > 25000, "capped regeneration still charges");
+    }
+    const auto none = aps380::electricStep(p, 25000, 1000, 35, 0, .002, true, 0, 1.0, 0, false, 0.0);
+    check(none.torque == 0 && none.shaftPower == 0 && near(none.packPower, 300), "charge 0: no lift-off regeneration");
+    const auto bad = aps380::electricStep(p, 25000, 1000, 35, 0, .002, true, 0, 1.0, 0, false, NAN);
+    check(bad.torque == 0 && bad.shaftPower == 0, "non-finite charge availability: no regeneration");
+    const auto over = aps380::electricStep(p, 25000, 1000, 35, 0, .002, true, 0, 1.0, 0, false, 7.0);
+    check(near(over.shaftPower, -60000, 1e-6), "charge availability above 1 is clamped to 1");
+    // Brake pedal: lift-off 100 Nm + brake 100 Nm = 200 Nm = 40 kW at 200 rad/s. A 30 kW cap keeps the
+    // lift-off part and reports 50 Nm of brake regeneration, so friction replaces the other 50 Nm.
+    const auto full = aps380::electricStep(p, 25000, 200, 10, 0, .002, true, .5, 1.0, 100, false, 1.0);
+    const auto half = aps380::electricStep(p, 25000, 200, 10, 0, .002, true, .5, 1.0, 100, false, .5);
+    const auto liftOnly = aps380::electricStep(p, 25000, 200, 10, 0, .002, true, .5, 1.0, 100, false, 100.0 * 200 / 60000);
+    const auto zero = aps380::electricStep(p, 25000, 200, 10, 0, .002, true, .5, 1.0, 100, false, 0.0);
+    check(near(full.torque, -200, 1e-9) && near(full.brakeRegenTorque, 100, 1e-9), "brake: full regeneration at charge 1");
+    check(near(half.shaftPower, -30000, 1e-6) && near(half.brakeRegenTorque, 50, 1e-9),
+          "brake: 30 kW cap -> lift-off kept, 50 Nm brake regeneration reported");
+    check(near(liftOnly.brakeRegenTorque, 0, 1e-9) && near(liftOnly.torque, -100, 1e-9),
+          "brake: cap equal to lift-off -> no brake regeneration (friction takes it all)");
+    check(zero.torque == 0 && zero.brakeRegenTorque == 0, "brake: charge 0 -> friction only");
+    // Propulsion is not affected by the charge availability.
+    for (double f : {1.0, .3, 0.0}) {
+        const auto drive = aps380::electricStep(p, 25000, 1000, 35, 1, .002, true, 0, 1.0, 0, false, f);
+        check(near(drive.shaftPower, 202000, 1e-6), "propulsion unchanged by charge availability");
+    }
+    // Rolling backwards in drive (motor turning backwards) is also regeneration and is capped.
+    const auto back = aps380::electricStep(p, 25000, -1000, 35, 0, .002, true, 0, 1.0, 0, false, .5);
+    check(near(back.shaftPower, -30000, 1e-6) && back.torque > 0, "rolling backwards: recovered power capped");
+    // Reverse gear: no brake regeneration; lift-off regeneration obeys the cap.
+    const auto rev = aps380::electricStep(p, 25000, 1000, 2, 0, .002, true, .5, 1.0, 100, true, .5);
+    check(rev.brakeRegenTorque == 0 && -rev.shaftPower <= 30000 + 1e-6, "reverse: no brake regen, cap respected");
+
+    // Lift-off SOC taper: off in the struct default, on with liftOffRegenSocTaper (same 0.90-0.98 band).
+    const double cap = p.capacityWh;
+    const auto offHigh = aps380::electricStep(p, .95 * cap, 200, 10, 0, .002, true);
+    check(near(offHigh.torque, -100, 1e-9), "taper off (default): lift-off untapered at SOC 0.95");
+    aps380::EvParameters t = p;
+    t.liftOffRegenSocTaper = true;
+    check(near(aps380::electricStep(t, .50 * cap, 200, 10, 0, .002, true).torque, -100, 1e-9), "taper on: full at SOC 0.50");
+    check(near(aps380::electricStep(t, .90 * cap, 200, 10, 0, .002, true).torque, -100, 1e-9), "taper on: full at SOC 0.90");
+    check(near(aps380::electricStep(t, .95 * cap, 200, 10, 0, .002, true).torque, -100 * .375, 1e-9),
+          "taper on: 0.375 at SOC 0.95");
+    check(aps380::electricStep(t, .98 * cap, 200, 10, 0, .002, true).torque == 0, "taper on: zero at SOC 0.98");
+    // Both paths together at SOC 0.95: lift-off 37.5 Nm + brake 37.5 Nm.
+    const auto both = aps380::electricStep(t, .95 * cap, 200, 10, 0, .002, true, .5, 1.0, 100, false);
+    check(near(both.torque, -75, 1e-9) && near(both.brakeRegenTorque, 37.5, 1e-9), "taper on: both paths 0.375 at SOC 0.95");
+    // Cell-SOC mode: the taper uses the measured cell SOC (battery energy for the step).
+    const auto cell = aps380::electricStep(t, aps380::batteryEnergyForStep(t, true, .95, .10 * cap), 200, 10, 0, .002, true);
+    check(near(cell.torque, -37.5, 1e-9), "taper on: cell SOC 0.95 tapers lift-off even with a low pack model");
+    // Propulsion is unaffected by the taper.
+    check(near(aps380::electricStep(t, .95 * cap, 1000, 35, 1, .002, true).shaftPower, 202000, 1e-6),
+          "taper on: propulsion unchanged at high SOC");
+    std::printf("%d charge/lift-off taper checks, %d failed\n", checks - checksBefore, failures - failedBefore);
+    return failures ? 1 : 0;
+}
+
 int main()
 {
     const aps380::EvParameters p = {404, 202000, 60000, 100, .92, .85, 300, 50000, 355, 62.5, .05};
@@ -670,5 +751,6 @@ int main()
     const int taper = taperChecks(p);
     const int brakeRegen = brakeRegenChecks(p);
     const int cellSoc = cellSocChecks(p);
-    return reverseChecks(p) | brakeRegen | taper | cellSoc;
+    const int charge = chargeChecks(p);
+    return reverseChecks(p) | brakeRegen | taper | cellSoc | charge;
 }

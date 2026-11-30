@@ -70,7 +70,43 @@ int main() {
             require(!e.receive(msg,"race",40) && e.fault && !e.socValid && e.apply(40)==0,"invalid v2 SOC fails closed");
         }
         aps380_power::Limit f;f.enable();
-        require(!f.receive("APS380POWER3 race 0 50 .5 1 .5","race",50) && f.fault,"unknown version rejected");
+        require(!f.receive("APS380POWER3 race 0 50 .5 1 .5","race",50) && f.fault,"v3 rejected without the charge opt-in");
+    }
+    {
+        // Versions 3/4: opt-in charge availability (charge-side SOP). Same acceptance, expiry and latch rules.
+        aps380_power::Limit n;
+        require(n.applyCharge(60)==1,"charge availability defaults to unity (feature off)");
+        n.enableCharge();
+        require(!n.chargeEnabled && n.applyCharge(60)==1,"charge opt-in needs the power limiter");
+        n.enable();require(n.applyCharge(60)==1,"power limiter alone keeps regeneration unchanged");
+        aps380_power::Limit g;g.enable();g.enableCharge();
+        require(g.applyCharge(60)==0 && g.apply(60)==0,"charge opt-in: waiting -> no regeneration, no propulsion");
+        require(g.receive("APS380POWER3 race 0 60 .6 1 .35","race",60),"v3 initial reset accepted");
+        require(g.apply(60.01)==.6 && g.applyCharge(60.01)==.35,"v3 fraction and charge availability applied");
+        require(g.receive("APS380POWER4 race 1 60.02 .6 0 .91 .1","race",60.02),"v4 accepted");
+        require(g.socValid && g.soc==.91 && g.applyCharge(60.02)==.1,"v4 carries SOC and charge availability");
+        require(!g.receive("APS380POWER4 race 1 60.03 .6 0 .91 1","race",60.03) && g.applyCharge(60.03)==.1,
+                "replayed charge availability ignored");
+        require(g.applyCharge(60.6)==0 && g.apply(60.6)==0 && std::string(g.status)=="FAULT_STALE","stale: charge 0");
+        require(!g.receive("APS380POWER3 race 2 60.61 .6 0 1","race",60.61) && g.applyCharge(60.61)==0,
+                "latched: heartbeat cannot restore charging");
+        require(g.receive("APS380POWER3 race 3 60.62 .6 1 .8","race",60.62) && g.applyCharge(60.62)==.8,
+                "RESET recovers charge availability");
+        aps380_power::Limit h;h.enable();h.enableCharge();
+        require(!h.receive("APS380POWER1 race 0 70 .6 1","race",70) && h.fault && h.applyCharge(70)==0,
+                "charge opt-in: a v1 packet (no charge field) fails closed");
+        aps380_power::Limit i2;i2.enable();i2.enableCharge();
+        require(!i2.receive("APS380POWER2 race 0 70 .6 1 .5","race",70) && i2.fault,"charge opt-in: v2 fails closed");
+        for(const char *bad:{"nan","inf","-0.01","1.01","","0.5 junk"}) {
+            aps380_power::Limit e;e.enable();e.enableCharge();
+            std::string msg=std::string("APS380POWER3 race 0 80 .5 1 ")+bad;
+            require(!e.receive(msg,"race",80) && e.fault && e.applyCharge(80)==0 && e.apply(80)==0,
+                    "invalid charge availability fails closed");
+        }
+        aps380_power::Limit j;j.enable();j.enableCharge();
+        require(j.receive("APS380POWER3 race 0 90 .4 1 .5","race",90),"charge set");
+        j.trip("FAULT_INVALID",90.1);
+        require(j.applyCharge(90.1)==0,"trip clears charge availability");
     }
     {
         // Cell mode needs both opt-ins; the SOC accessor is false without APS380_CELL_SOC=1.
@@ -121,6 +157,25 @@ int main() {
     aps380_live::send(0,"test");len=sizeof(native);count=recvfrom(peer,packet,sizeof(packet),0,(sockaddr*)&native,&len);
     require(count>0 && std::string(packet,count).find("\"battery_soc\":0.187500000")!=std::string::npos,
             "telemetry echoes the cell SOC used");
+    aps380_live::close();
+    // Charge limit over loopback: APS380_CHARGE_LIMIT=1 needs v3/v4 packets and echoes the availability.
+    _putenv_s("APS380_CHARGE_LIMIT","1");aps380_live::init(1);
+    require(aps380_live::chargeLimit(0)==0,"charge limit on: no regeneration before the first packet");
+    aps380_live::send(0,"test");len=sizeof(native);count=recvfrom(peer,packet,sizeof(packet),0,(sockaddr*)&native,&len);
+    require(count>0 && std::string(packet,count).find("\"charge_enabled\":true")!=std::string::npos,"echo: charge enabled");
+    command="APS380POWER4 "+aps380_live::streams[0].id+" 0 ";
+    sprintf(value,"%.9f .3 1 .85 .25",aps380_live::clockSeconds());command+=value;
+    sendto(peer,command.c_str(),(int)command.size(),0,(sockaddr*)&native,sizeof(native));
+    for(int i=0;i<20 && !aps380_live::streams[0].power.active;++i){aps380_live::pollPower();Sleep(1);}
+    require(aps380_live::propulsionLimit(0)==.3 && aps380_live::chargeLimit(0)==.25,"v4 reaches propulsion and charge");
+    aps380_live::send(0,"test");len=sizeof(native);count=recvfrom(peer,packet,sizeof(packet),0,(sockaddr*)&native,&len);
+    require(count>0 && std::string(packet,count).find("\"charge_applied\":0.250000000")!=std::string::npos,
+            "telemetry echoes the applied charge availability");
+    aps380_live::close();_putenv_s("APS380_CHARGE_LIMIT","");_putenv_s("APS380_CELL_SOC","");
+    aps380_live::init(1);
+    require(aps380_live::chargeLimit(0)==1,"charge limit off: regeneration unchanged");
+    aps380_live::send(0,"test");len=sizeof(native);count=recvfrom(peer,packet,sizeof(packet),0,(sockaddr*)&native,&len);
+    require(count>0 && std::string(packet,count).find("\"charge_enabled\":false")!=std::string::npos,"echo: charge disabled");
     aps380_live::close();closesocket(peer);aps380_platform::cleanup();
     _putenv_s("APS380_CELL_SOC","");
     _putenv_s("APS380_MOCK_POWER_LIMIT","");_putenv_s("APS380_LIVE_PORT","");

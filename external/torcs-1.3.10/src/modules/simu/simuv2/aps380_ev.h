@@ -17,9 +17,13 @@ struct EvParameters {
     // Brake-pedal regeneration (blended): extra motor regen torque, in Nm at the motor, that
     // replaces part of the rear friction brake request. 0 disables it (original model).
     double brakeRegenMaxTorque = 0.0;
-    // Pack SOC band (energy fraction of this vehicle model, not a cell SOC) over which the extra
-    // brake regeneration falls linearly from full to zero. Lift-off regeneration is not tapered.
+    // Battery SOC band (energy fraction of the battery state used by the step: the vehicle model, or the
+    // measured cell in cell-SOC mode) over which the extra brake regeneration falls linearly from full
+    // to zero.
     double brakeRegenSocTaperStart = 1.0, brakeRegenSocTaperEnd = 1.0;
+    // true: the same SOC band also tapers accelerator-release (lift-off) regeneration, so both paths
+    // behave the same at high SOC. false (struct default): lift-off is not tapered (original model).
+    bool liftOffRegenSocTaper = false;
     // Low-speed hand-over (m/s): the extra regeneration is zero at or below brakeRegenZeroSpeed and
     // full from brakeRegenFullSpeed, so friction alone holds the car and finishes the stop. In
     // TORCS, friction loses effect near standstill (the brake torque is clamped when wheel spin
@@ -73,7 +77,8 @@ inline double batteryEnergyAfterStep(bool cellMode, double energyForStep, double
     return cellMode ? energyForStep : stepEnergyWh;
 }
 
-// Fraction of the brake-pedal regeneration allowed at a pack SOC (energy fraction).
+// Fraction of the regeneration allowed at a battery SOC (energy fraction): brake-pedal regeneration,
+// and lift-off regeneration when liftOffRegenSocTaper is set.
 inline double brakeRegenSocFactor(const EvParameters &p, double soc)
 {
     if (soc >= p.brakeRegenSocTaperEnd) return 0.0;
@@ -113,7 +118,7 @@ inline EvStep electricStep(const EvParameters &p, double energyWh,
                           double omega, double speed, double throttle,
                           double dt, bool engaged, double brake = 0.0,
                           double propulsionFraction = 1.0, double brakeRegenRequestNm = 0.0,
-                          bool reverse = false)
+                          bool reverse = false, double chargeFraction = 1.0)
 {
     // In reverse the gearbox ratio is negative, so omega is positive while the car moves backwards:
     // the motor-frame rules below (propulsion, lift-off, limiter, energy) apply unchanged. Reverse
@@ -142,6 +147,8 @@ inline EvStep electricStep(const EvParameters &p, double energyWh,
         const double fade = (std::min)(speed / 2.0, 1.0);
         double regen = (std::min)(p.regenTorque, p.maxRegenPower/(std::max)(w, 1.0))*fade
             *(1.0-throttle/p.neutralPedal);
+        if (p.liftOffRegenSocTaper)
+            regen *= brakeRegenSocFactor(p, energyWh / p.capacityWh);
         if (w > 0.0 && dt > 0.0)
             regen = (std::min)(regen, ((p.capacityWh-energyWh)*3600.0/dt+p.auxiliaryPower)/(p.regenEfficiency*w));
         torque = omega < 0.0 ? regen : -regen;
@@ -163,9 +170,14 @@ inline EvStep electricStep(const EvParameters &p, double energyWh,
         torque -= brakeRegen;
     }
     // Account for signed shaft work, including a vehicle rolling backwards.
+    // Opt-in charge availability (charge-side SOP from the battery side): the recovered shaft power is
+    // capped at chargeFraction x maxRegenPower. It applies to every regenerating case (lift-off, brake
+    // pedal, rolling backwards); brakeRegenTorque below reports what remains, so friction makes up the rest.
+    const double chargeCap = p.maxRegenPower * (std::isfinite(chargeFraction) ?
+        (std::max)(0.0, (std::min)(1.0, chargeFraction)) : 0.0);
     double shaft = torque*omega;
     if (shaft < 0.0 && w > 0.0) {
-        double recovered = (std::min)(-shaft, p.maxRegenPower);
+        double recovered = (std::min)(-shaft, chargeCap);
         if (dt > 0.0)
             recovered = (std::min)(recovered, ((p.capacityWh-energyWh)*3600.0/dt+p.auxiliaryPower)/p.regenEfficiency);
         shaft = -recovered;

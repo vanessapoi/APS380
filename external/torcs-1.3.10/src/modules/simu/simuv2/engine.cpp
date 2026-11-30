@@ -126,6 +126,8 @@ SimEngineConfig(tCar *car)
 		p.brakeRegenMaxTorque = MAX(0.0, GfParmGetNum(hdle, "Electric Powertrain", "brake regen max torque Nm", NULL, 0.0));
 		p.brakeRegenSocTaperStart = GfParmGetNum(hdle, "Electric Powertrain", "brake regen soc taper start", NULL, .90f);
 		p.brakeRegenSocTaperEnd = GfParmGetNum(hdle, "Electric Powertrain", "brake regen soc taper end", NULL, .98f);
+		// The same SOC band also tapers lift-off regeneration (default yes; "no" = original untapered lift-off).
+		p.liftOffRegenSocTaper = strcmp(GfParmGetStr(hdle, "Electric Powertrain", "lift off regen soc taper", "yes"), "no") != 0;
 		// Set explicitly: the car struct is calloc'ed, so EvParameters member defaults never run here.
 		p.brakeRegenZeroSpeed = GfParmGetNum(hdle, "Electric Powertrain", "brake regen zero speed mps", NULL, 1.0f);
 		p.brakeRegenFullSpeed = GfParmGetNum(hdle, "Electric Powertrain", "brake regen full speed mps", NULL, 2.0f);

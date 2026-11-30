@@ -403,7 +403,8 @@ SimUpdate(tSituation *s, double deltaTime, int telemetry)
 			const double batteryEnergy = aps380::batteryEnergyForStep(e.ev, cellMode, cellSoc, e.evEnergyWh);
 			aps380::EvStep step = aps380::electricStep(e.ev, batteryEnergy, e.rads,
 				fabs(car->DynGC.vel.x), car->ctrl->accelCmd, active ? SimDeltaTime : 0.0, engaged, car->ctrl->brakeCmd,
-                aps380_live::propulsionLimit(ncar), brakeRegenRequest, car->transmission.gearbox.gear < 0);
+                aps380_live::propulsionLimit(ncar), brakeRegenRequest, car->transmission.gearbox.gear < 0,
+                aps380_live::chargeLimit(ncar));
 			e.evBrakeRegenTorque = step.brakeRegenTorque;
 			e.Tq = (tdble)step.torque;
 			e.evPackPower = step.packPower;
