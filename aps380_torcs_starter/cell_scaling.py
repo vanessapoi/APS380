@@ -12,11 +12,15 @@ class CellParameters:
     discharge_limit_A: float = PROTOTYPE.discharge_limit_A
     charge_limit_A: float = PROTOTYPE.charge_limit_A
     experiment_scale: float = 1.0
+    # Optional separate scale for regeneration (vehicle power < 0). 0 = experiment_scale for both
+    # directions (the original symmetric scaling). A higher discharge scale with an unchanged charge scale
+    # raises the propulsion current without raising the regen charge current.
+    charge_experiment_scale: float = 0.0
 
     def __post_init__(self):
         for name, value in asdict(self).items():
             finite_number(name, value)
-            is_limit = name in ('discharge_limit_A', 'charge_limit_A')
+            is_limit = name in ('discharge_limit_A', 'charge_limit_A', 'charge_experiment_scale')
             if value < 0 or (value == 0 and not is_limit):
                 raise ValueError(f"{name} must be {'nonnegative' if is_limit else 'positive'}")
 
@@ -29,7 +33,9 @@ def scale_to_cell(vehicle_power_W, params=CellParameters()):
     if energy <= 0 or ratio <= 0:
         raise ValueError('Cell energy scaling underflowed to zero')
     scaled_power = finite_number('scaled cell power', vehicle_power_W * ratio)
-    requested_power = finite_number('requested cell power', -scaled_power * params.experiment_scale)
+    scale = (params.charge_experiment_scale if vehicle_power_W < 0 and params.charge_experiment_scale > 0
+             else params.experiment_scale)
+    requested_power = finite_number('requested cell power', -scaled_power * scale)
     raw = finite_number('requested cell current', requested_power / params.nominal_voltage_V)
     command = max(-params.discharge_limit_A, min(params.charge_limit_A, raw))
     command_power = finite_number('command cell power', command * params.nominal_voltage_V)

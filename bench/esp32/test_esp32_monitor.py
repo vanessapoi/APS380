@@ -220,6 +220,15 @@ class SafetyGuardTests(unittest.TestCase):
                              '--send', 'sim  on', '--send-at-end', 'SIM OFF'])
         self.assertEqual((args.send, args.send_at_end), (['SIM ON'], ['SIM OFF']))
 
+    def test_profile_commands(self):
+        self.assertEqual(m.parse_args(['--port', 'COM4', '--send', 'profile']).send, ['PROFILE'])
+        self.parse(['--port', 'COM4', '--send', 'PROFILE 10A'])          # changes firmware state
+        args = m.parse_args(['--port', 'COM4', '--allow-state-commands', '--send', 'profile 10a'])
+        self.assertEqual(args.send, ['PROFILE 10A'])
+        for command in ('PROFILE 20A', 'PROFILE 10', 'PROFILE10A'):
+            with self.subTest(command=command):
+                self.parse(['--port', 'COM4', '--allow-state-commands', '--send', command])
+
     def test_unknown_commands_rejected_even_with_flag(self):
         for command in ('SIM I 1 1.3', 'SIM TEMP 55', 'ARM', 'ENABLE', ''):
             with self.subTest(command=command):

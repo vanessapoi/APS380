@@ -105,7 +105,8 @@ def regen_vehicle_mapping(cell_charge_A, cell, profile):
     finite('charge SOP current', cell_charge_A)
     if cell_charge_A < 0:
         raise ValueError('Charge SOP current must be nonnegative')
-    k = -scale_to_cell(1., cell)['cell_power_requested_W']
+    # Regeneration side of the scaling (charge_experiment_scale when the bench uses a separate charge ratio).
+    k = scale_to_cell(-1., cell)['cell_power_requested_W']
     u = profile['unvalidated']
     v_nom, eta, aux, cap = cell.nominal_voltage_V, u['regen_efficiency'], u['auxiliary_power_W'], u['max_regen_shaft_power_W']
     for name, value in (('nominal voltage', v_nom), ('regen efficiency', eta), ('auxiliary power', aux),

@@ -31,6 +31,8 @@ from cell_sop import RintEstimator, RintParameters, vehicle_mapping  # noqa: E40
 from charge_sop import regen_vehicle_mapping  # noqa: E402
 
 DEFAULT_SOP_CONFIG = HERE / 'rint_sop_bench.json'
+DEFAULT_SOP_CONFIG_10A = HERE / 'rint_sop_bench_10a.json'   # --current-profile 10A (mock only)
+DEFAULT_SOP_CONFIG_6A = HERE / 'rint_sop_bench_6a.json'     # --current-profile 6A (mock only)
 DEFAULT_CHARGE_SOP_CONFIG = HERE / 'charge_sop_bench.json'
 
 
@@ -168,9 +170,31 @@ class MeasuredRintPolicy:
     label = 'ESP32 MEASURED CELL CURRENT SOC + RINT SOP (UNVALIDATED R0/OCV); NOT PHYSICAL PROTECTION'
 
     def __init__(self, parameters, observer, demand_gain, controller_state, sop_temperature_C=25.0,
-                 temperature_model=None, temperature_source=None, clock=time.perf_counter, charge_parameters=None):
+                 temperature_model=None, temperature_source=None, clock=time.perf_counter, charge_parameters=None,
+                 current_basis='terminal', voltage_guard=None, measurement_source=None):
         if not (math.isfinite(demand_gain) and demand_gain > 0):
             raise ValueError('demand_gain must be positive')
+        # current_basis: how the SOP discharge limit becomes TORCS availability.
+        #   'terminal' (original): cell power = I_sop x V_terminal(I_sop) (~ the voltage floor when it binds). The
+        #     forward demand converts cell power to current at V_nominal, so the bench requests only
+        #     I_sop x V_terminal / V_nominal (~0.82 x I_sop at a 3.0 V floor).
+        #   'nominal': cell power = I_sop x V_nominal, the inverse of the forward demand conversion (the charge
+        #     SOP mapping already uses this basis), so full pedal requests exactly I_sop. The voltage-floor
+        #     current itself is unchanged.
+        if current_basis not in ('terminal', 'nominal'):
+            raise ValueError("current_basis must be 'terminal' or 'nominal'")
+        # voltage_guard (dict(margin_V=...)) or None: closed-loop limit from the latest measured terminal voltage and
+        # current. With V(I) ~ V_meas + (I - I_meas) * R (charging-positive I, R = r0 + margin), the discharge
+        # current that reaches V_min + margin and the charge current that reaches V_max - margin are computed and
+        # only ever LOWER the model limits (min). It covers voltage drop the Rint model does not predict
+        # (polarisation, resistance above the assumption). Needs measurement_source() -> latest bench Sample.
+        if voltage_guard is not None:
+            if measurement_source is None:
+                raise ValueError('the measured-voltage guard needs a measurement source')
+            margin = voltage_guard.get('margin_V')
+            if not (isinstance(margin, (int, float)) and math.isfinite(margin) and 0 <= margin < 0.5):
+                raise ValueError('voltage guard margin_V must be in [0, 0.5) V')
+        self.current_basis, self.voltage_guard, self.measurement_source = current_basis, voltage_guard, measurement_source
         self.estimator = RintEstimator(parameters, load_reference())
         self.observer, self.gain = observer, demand_gain
         self.controller_state = controller_state
@@ -200,7 +224,8 @@ class MeasuredRintPolicy:
                     minimum_voltage_V=p.minimum_voltage_V, maximum_discharge_A=p.maximum_discharge_A,
                     capacity_Ah=p.capacity_Ah, soc_reserve_fraction=p.soc_reserve_fraction,
                     soc_source='ESP32 measured cell current (Coulomb counting)',
-                    physical_safety_authorization=False,
+                    physical_safety_authorization=False, current_basis=self.current_basis,
+                    voltage_guard=self.voltage_guard,
                     **({'temperature_sop_candidate': self.temperature_model.describe()}
                        if self.temperature_model is not None else {}),
                     **({'charge_sop': dict(dataclasses.asdict(self.charge.c), r0_ohm=p.r0_ohm,
@@ -239,6 +264,38 @@ class MeasuredRintPolicy:
             sop_binding=binding_constraint(result, p.maximum_discharge_A) if split is not None else status)
         return result
 
+    def _guard_sample(self, snap):
+        """Latest measured sample for the voltage guard, or None (guard off, stale or incomplete data)."""
+        if self.voltage_guard is None or not snap['fresh']:
+            return None
+        s = self.measurement_source()
+        values = (getattr(s, 'v_cell', None), getattr(s, 'i_cell', None))
+        if s is None or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values) or s.v_cell <= 0:
+            return None
+        return s
+
+    def _guard_discharge(self, result, s):
+        p = self.estimator.p
+        r = p.r0_ohm + p.r0_margin_ohm
+        target = p.minimum_voltage_V + self.voltage_guard['margin_V']
+        guard = max(0.0, (s.v_cell - target) / r - s.i_cell)      # discharge magnitude reaching the target
+        result.update(sop_measured_guard_A=guard, sop_measured_guard_target_V=target,
+                      sop_measured_V=s.v_cell, sop_measured_I=s.i_cell)
+        if guard < result['sop_max_discharge_A']:
+            result.update(sop_max_discharge_A=guard, sop_current_at_max_power_A=guard,
+                          sop_terminal_at_max_power_V=target, sop_max_discharge_W=guard * target,
+                          sop_reason='MEASURED_VOLTAGE_GUARD')
+
+    def _guard_charge(self, charge, s):
+        p, c = self.estimator.p, self.charge.c
+        r = p.r0_ohm + p.r0_margin_ohm
+        target = c.maximum_voltage_V - self.voltage_guard['margin_V']
+        guard = max(0.0, s.i_cell + (target - s.v_cell) / r)      # charge current reaching the target
+        charge.update(charge_sop_measured_guard_A=guard, charge_sop_measured_guard_target_V=target)
+        if guard < charge['charge_sop_max_charge_A']:
+            charge.update(charge_sop_max_charge_A=guard, charge_sop_terminal_V=target,
+                          charge_sop_max_charge_W=guard * target, charge_sop_binding='MEASURED_VOLTAGE_GUARD')
+
     def evaluate_row(self, row):
         if self.cell is None:
             raise ValueError('Policy requires the receiver scaling/profile (configure)')
@@ -246,8 +303,16 @@ class MeasuredRintPolicy:
         state = self.controller_state()
         result = (self.estimator.estimate(snap['soc'], self.sop_temperature_C) if self.temperature_model is None
                   else self._candidate_estimate(snap['soc']))
+        sample = self._guard_sample(snap)
+        if sample is not None and result.get('sop_model_valid', True):
+            self._guard_discharge(result, sample)
+        if self.current_basis == 'nominal':
+            basis_W = result['sop_max_discharge_A'] * self.cell.nominal_voltage_V
+        else:
+            basis_W = result['sop_max_discharge_W']
+        result.update(sop_current_basis=self.current_basis, sop_request_basis_W=basis_W)
         # Same gain as the forward demand scaling: cell W / gain -> standard-scale cell W.
-        result.update(vehicle_mapping(result['sop_max_discharge_W'] / self.gain, self.cell, self.profile, row))
+        result.update(vehicle_mapping(basis_W / self.gain, self.cell, self.profile, row))
         fraction = math.floor(result['sop_vehicle_fraction'] * 1e9) / 1e9
         result.update(sop_unquantized_vehicle_fraction=result['sop_vehicle_fraction'],
                       measured_soc=snap['soc'], measured_soc_age_s=snap['age_s'],
@@ -257,6 +322,8 @@ class MeasuredRintPolicy:
         if self.charge is not None:
             # Charge-side SOP at the same SOC; the temperature candidate (if any) is not applied to charging.
             charge = self.charge.estimate(snap['soc'], self.sop_temperature_C)
+            if sample is not None and charge.get('charge_sop_model_valid', True):
+                self._guard_charge(charge, sample)
             charge.update(regen_vehicle_mapping(charge['charge_sop_max_charge_A'] / self.gain, self.cell, self.profile))
             result.update(charge)
         if state != 'RUNNING' or not snap['fresh']:

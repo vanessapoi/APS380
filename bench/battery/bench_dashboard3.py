@@ -220,7 +220,8 @@ def scaling_line(snap, scaling):
     head = f"r {scaling['ratio']:.3g} · k_eff {scaling['k_eff']:.3g} W/W · 1 cell = {scaling['virtual_pack_Wh'] / 1000:.0f} kWh"
     if not bl._finite(pack):
         return {'text': head, 'ratio': scaling['ratio']}
-    cell_W = -pack * 1000 * scaling['k_eff']                       # charging positive
+    k = scaling.get('k_charge', scaling['k_eff']) if pack < 0 else scaling['k_eff']   # regen may use r_chg
+    cell_W = -pack * 1000 * k                                      # charging positive
     return {'text': f"Tesla {pack:+.1f} kW × k_eff → cell {cell_W:+.2f} W → {cell_W / scaling['nominal_V']:+.2f} A   ({head})",
             'ratio': scaling['ratio'], 'cell_W': cell_W}
 
@@ -475,7 +476,8 @@ class Page2Model:
         dis, reg = (e.get('pack_discharge_Wh') or {}).get('value'), (e.get('pack_regen_Wh') or {}).get('value')
         if not (scaling and bl._finite(init) and bl._finite(cc) and bl._finite(dis) and bl._finite(reg)):
             return bd.metric_row('ΔSOC measured / from Tesla energy', bl.NOT_AVAILABLE)
-        expected = (dis - reg) / scaling['virtual_pack_Wh'] * 100
+        expected = (dis / scaling['virtual_pack_Wh']
+                    - reg / scaling.get('charge_virtual_pack_Wh', scaling['virtual_pack_Wh'])) * 100
         return bd.metric_row('ΔSOC measured / from Tesla energy', f"{(cc - init) * 100:+.2f} / {-expected:+.2f} %p",
                              'COMPUTED', detail='expected = -(pack discharge - regen) / E_virt; differences: '
                                                 'losses, auxiliary load, nominal-voltage current, clamps, slew')
@@ -667,9 +669,14 @@ def scaling_info(folder, config):
     if not (ratio > 0 and v > 0 and q > 0 and e_pack > 0):
         return None
     k_eff = ratio * v * q / e_pack
+    # --charge-power-ratio: regeneration uses its own scale (experiment scale for regen x the same gain).
+    charge_scale = cell.get('charge_experiment_scale')
+    charge_ratio = float(charge_scale) * gain if bl._finite(charge_scale) and charge_scale > 0 else ratio
     source = (f"--power-ratio {cfg['power_ratio']:g}" if bl._finite(cfg.get('power_ratio'))
               else f'experiment scale {scale:g} x demand gain {gain:g}')
     return {'ratio': ratio, 'k_eff': k_eff, 'virtual_pack_Wh': e_pack / ratio, 'pack_Wh': e_pack,
+            'charge_ratio': charge_ratio, 'k_charge': charge_ratio * v * q / e_pack,
+            'charge_virtual_pack_Wh': e_pack / charge_ratio,
             'cell_Wh': v * q, 'nominal_V': v, 'source': source, 'gain': gain, 'experiment_scale': scale,
             'unified_soc': bool(cfg.get('unified_soc'))}
 

@@ -47,8 +47,11 @@ SOURCES = ('HW', 'SIM')
 EVENT_LEVELS = ('WARN', 'CRIT', 'INFO')
 EVENT_ACTIONS = ('SET', 'CLEAR', 'RESET', 'STILL_ACTIVE')
 
-INFO_COMMANDS = ('HDR', 'STATUS')
-STATE_COMMANDS = ('SIM ON', 'SIM OFF', 'SIM AUTO', 'RESET')
+# PROFILE (report) and PROFILE 5A / 10A (switch the alarm-limit profile) exist only in the APS380 bench build
+# with selectable profiles; older firmware answers 'Unknown command'. The battery bench sends PROFILE 10A only
+# for its 10A profile and verifies the reply (bench/battery/firmware_profile.py).
+INFO_COMMANDS = ('HDR', 'STATUS', 'PROFILE')
+STATE_COMMANDS = ('SIM ON', 'SIM OFF', 'SIM AUTO', 'RESET', 'PROFILE 5A', 'PROFILE 10A')
 REFUSED_PORTS = ('COM10',)
 
 

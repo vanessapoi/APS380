@@ -53,13 +53,51 @@ sys.path.insert(0, str(HERE.parent / 'bk8500'))
 
 ARM_PHRASE = 'ARM BATTERY'
 
-# Absolute ceilings agreed for the bench plan; CLI stage limits may only be tighter.
+# Absolute ceilings agreed for the bench plan (the 5 A profile); CLI stage limits may only be tighter.
 ABS_ELOAD_MAX_A = 6.0
 ABS_CHARGE_MAX_A = 1.0
 ABS_DISCHARGE_MAX_A = 5.0
 ABS_V_MIN = 2.8
 ABS_V_MAX = 4.2
 ABS_PSU_MAX_A = 1.1
+
+# Current profiles: absolute ceilings per profile (--current-profile). '5A' is the approved bench envelope.
+# '10A' is a development profile: MOCK ONLY until the electrical team confirms the 10 A protection
+# (fuse, wiring, connectors, PCB shunt/traces, BK8500 low-voltage CC, independent disconnect, firmware
+# PROFILE 10A). It raises only the discharge path (cell 10 A, e-load 12 A = PSU 1 A + 10 A + margin); the
+# PSU (1 A) and the charge ceiling (1 A) are unchanged, so regeneration current is not increased.
+# 10A on the physical bench: the software path (operator confirmation, ESP32 PROFILE 10A handshake that must
+# succeed before ARM, 10A SOP options) is implemented, but stays DISABLED until the lab session has verified
+# the fuse rating, the firmware PROFILE 10A reply on the real board and the hardware checks. Enabling it is a
+# deliberate one-line change after that verification.
+TEN_AMP_HARDWARE_ENABLED = False
+
+
+def hardware_allowed(profile):
+    return CURRENT_PROFILES[profile]['hardware'] or (profile == '10A' and TEN_AMP_HARDWARE_ENABLED)
+
+
+CURRENT_PROFILES = {
+    '5A': {'eload_max_A': ABS_ELOAD_MAX_A, 'charge_max_A': ABS_CHARGE_MAX_A,
+           'discharge_max_A': ABS_DISCHARGE_MAX_A, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': True},
+    '10A': {'eload_max_A': 12.0, 'charge_max_A': ABS_CHARGE_MAX_A,
+            'discharge_max_A': 10.0, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': False},
+    # 6A EV driving profile (MOCK ONLY): full pedal ~6.0 A (power ratio 0.39), regeneration unchanged (0.27).
+    # With the default SOP (R 0.11 ohm, 3.0 V floor) full propulsion stays available down to ~42 % SOC and
+    # then derates progressively. Ceilings: cell 6.5 A, e-load 7.5 A (PSU 1 A + 6.5 A); charge/PSU unchanged.
+    '6A': {'eload_max_A': 7.5, 'charge_max_A': ABS_CHARGE_MAX_A,
+           'discharge_max_A': 6.5, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': False},
+}
+# Profiles whose propulsion SOP uses the nominal current basis, the measured-voltage guard and (with propulsion
+# feedback) the charge-side SOP by default. The 5A profile keeps the original 11/30 behaviour.
+EV_SOP_PROFILES = ('6A', '10A')
+# Stage limits used when --eload-max-A / --charge-max-A / --discharge-max-A are not given (5A: the original CLI
+# defaults, unchanged) and power ratios used with --demand torcs when --power-ratio / --charge-power-ratio are
+# not given (6A and 10A only; 5A runs keep giving --power-ratio explicitly). Explicit values always win.
+STAGE_DEFAULTS = {'5A': {'eload_max_A': 2.0, 'charge_max_A': 0.5, 'discharge_max_A': 0.5},
+                  '10A': {'eload_max_A': 12.0, 'charge_max_A': 1.0, 'discharge_max_A': 10.0},
+                  '6A': {'eload_max_A': 7.5, 'charge_max_A': 1.0, 'discharge_max_A': 6.5}}
+RATIO_DEFAULTS = {'6A': (0.39, 0.27), '10A': (0.65, 0.27)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,24 +123,33 @@ class BenchLimits:
     startup_timeout_s: float = 180.0      # time allowed to connect the cell after ARM
     neutral_band_A: float = 0.05
     pre_connect_fraction: float = 0.95    # e-load = fraction x PSU before the cell is connected
+    profile: str = '5A'                   # current profile (CURRENT_PROFILES): sets the absolute ceilings
 
     def validate(self):
+        if self.profile not in CURRENT_PROFILES:
+            raise ValueError(f'unknown current profile {self.profile!r}')
+        ceiling = CURRENT_PROFILES[self.profile]
         for f in dataclasses.fields(self):
+            if f.name == 'profile':
+                continue
             v = getattr(self, f.name)
             if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
                 raise ValueError(f'{f.name} must be a finite nonnegative number')
+        abs_eload, abs_charge = ceiling['eload_max_A'], ceiling['charge_max_A']
+        abs_discharge, abs_psu = ceiling['discharge_max_A'], ceiling['psu_max_A']
         checks = [
-            (self.eload_max_A <= ABS_ELOAD_MAX_A, f'eload_max_A must be <= {ABS_ELOAD_MAX_A}'),
-            (self.charge_max_A <= ABS_CHARGE_MAX_A, f'charge_max_A must be <= {ABS_CHARGE_MAX_A}'),
-            (self.discharge_max_A <= ABS_DISCHARGE_MAX_A, f'discharge_max_A must be <= {ABS_DISCHARGE_MAX_A}'),
+            (self.eload_max_A <= abs_eload, f'eload_max_A must be <= {abs_eload} ({self.profile} profile)'),
+            (self.charge_max_A <= abs_charge, f'charge_max_A must be <= {abs_charge} ({self.profile} profile)'),
+            (self.discharge_max_A <= abs_discharge,
+             f'discharge_max_A must be <= {abs_discharge} ({self.profile} profile)'),
             (ABS_V_MIN <= self.v_min < self.v_max <= ABS_V_MAX, f'voltage window must lie within {ABS_V_MIN}-{ABS_V_MAX} V'),
-            (self.psu_max_A <= ABS_PSU_MAX_A, f'psu_max_A must be <= {ABS_PSU_MAX_A}'),
+            (self.psu_max_A <= abs_psu, f'psu_max_A must be <= {abs_psu}'),
             (self.psu_off_max_A < self.psu_on_min_A <= self.psu_nominal_A <= self.psu_max_A,
              'need psu_off_max < psu_on_min <= psu_nominal <= psu_max'),
             (self.psu_nominal_A <= self.eload_max_A, 'eload_max_A must cover the PSU current (neutral point)'),
             (self.slew_A_per_s > 0 and self.esp32_stale_s > 0 and min(self.kcl_cycles, self.neutral_samples, self.psu_off_samples,
                  self.disconnect_probe_samples) >= 1, 'timing values must be positive'),
-            (self.startup_discharge_max_A <= ABS_DISCHARGE_MAX_A, 'startup discharge exceeds absolute limit'),
+            (self.startup_discharge_max_A <= abs_discharge, 'startup discharge exceeds absolute limit'),
             (0.5 <= self.pre_connect_fraction < 1.0, 'pre_connect_fraction must be in [0.5, 1)'),
         ]
         for ok, message in checks:
@@ -211,6 +258,9 @@ class BenchController:
         self.psu_meas = None        # latest measured PSU current, used for the e-load target
         self.last_cmd_s = None
         self.last_command = {}
+        # Optional extra ARM precondition: callable -> None (ok) or a reason string (ARM rejected). None for the
+        # 5A profile; the 10A hardware profile uses the ESP32 firmware PROFILE 10A handshake (firmware_profile.py).
+        self.arm_guard = None
 
     # ---- operator requests ----
     def arm(self):
@@ -219,6 +269,11 @@ class BenchController:
         s = self.last_sample
         if s is None or self.clock() - s.host_s > self.limits.esp32_stale_s:
             return 'Rejected: no fresh ESP32 sample yet.'
+        if self.arm_guard is not None:
+            problem = self.arm_guard()
+            if problem:
+                self._event('ARM_REJECTED', reason=problem)
+                return 'Rejected: ' + problem
         if not (isinstance(s.v_cell, float) and self.limits.v_min <= s.v_cell <= self.limits.v_max):
             return (f'Rejected: node voltage {s.v_cell} V is outside {self.limits.v_min}-{self.limits.v_max} V. '
                     'Switch the PSU output ON (voltage set to the cell voltage, cell disconnected) first.')
@@ -577,6 +632,10 @@ def bench_config(args, feedback_info=None):
         # One pack-to-cell scaling (power_scaling.py); None when the gain path (0.06 x demand_gain) is used.
         'power_ratio': getattr(args, 'power_ratio', None),
         'scaling': getattr(args, 'scaling_summary', None),
+        'charge_power_ratio': getattr(args, 'charge_power_ratio', None),
+        # Absolute current ceilings (battery_bench.CURRENT_PROFILES); 10A is a mock-only development profile.
+        'current_profile': getattr(getattr(args, 'limits', None), 'profile', '5A'),
+        'mock_cell_model': getattr(args, 'mock_cell_info', None),
         # The measured cell SOC is the TORCS vehicle battery state (APS380_CELL_SOC=1).
         'unified_soc': bool(getattr(args, 'unified_soc', False)),
         # Charge-side SOP caps TORCS regeneration (mock only; details in feedback.charge_sop).
@@ -701,10 +760,44 @@ class Bk8500Load:
             pass
 
 
+class MockCell:
+    """MOCK cell for --mock-cell-model ocv-rc: OCV(SOC) + R0 + one RC branch, charging-positive current.
+
+    OCV is the candidate literature curve (not validated on our cell). R0 0.085 ohm and the RC branch
+    (0.05 ohm, 40 s) are mock values shaped after the 2026-11-30 bench observations (step dV/dI ~0.085 ohm;
+    ~0.12-0.14 ohm effective after sustained ~4 A). They are not a fitted or validated cell model; nothing
+    here is used on hardware.
+    """
+
+    def __init__(self, ocv_fn, soc, capacity_Ah=3.5, r0_ohm=0.085, r1_ohm=0.05, tau_s=40.0):
+        if not 0 <= soc <= 1:
+            raise ValueError('mock cell SOC must be in [0, 1]')
+        self.ocv_fn, self.soc, self.capacity_Ah = ocv_fn, soc, capacity_Ah
+        self.r0_ohm, self.r1_ohm, self.tau_s = r0_ohm, r1_ohm, tau_s
+        self.v_rc = 0.0
+
+    def step(self, i_cell, dt_s):
+        self.soc = max(0.0, min(1.0, self.soc + i_cell * dt_s / 3600.0 / self.capacity_Ah))
+        a = math.exp(-dt_s / self.tau_s)
+        self.v_rc = self.v_rc * a + i_cell * self.r1_ohm * (1.0 - a)
+
+    def terminal_V(self, i_cell):
+        return self.ocv_fn(self.soc) + self.v_rc + i_cell * self.r0_ohm
+
+    def describe(self):
+        return {'model': 'MOCK ocv-rc (candidate OCV curve; mock R0/RC, not validated)', 'r0_ohm': self.r0_ohm,
+                'r1_ohm': self.r1_ohm, 'tau_s': self.tau_s, 'capacity_Ah': self.capacity_Ah}
+
+
 class MockBench:
     """Software stand-in for PSU + e-load + cell + ESP32 (no hardware)."""
 
-    def __init__(self, psu_A=1.0, v_ocv=3.6, r_ohm=0.1, clock=time.perf_counter):
+    def __init__(self, psu_A=1.0, v_ocv=3.6, r_ohm=0.1, clock=time.perf_counter, eload_max_A=ABS_ELOAD_MAX_A,
+                 cell_model=None):
+        self.eload_max_A = eload_max_A
+        # Optional MockCell (--mock-cell-model ocv-rc): SOC-dependent OCV + R0 + one RC branch. None keeps the
+        # original fixed-OCV / single-resistance mock (v_ocv, r_ohm) used by the existing tests.
+        self.cell_model = cell_model
         self.psu_on = False
         self.psu_A = psu_A
         self.psu_cv = v_ocv + 0.02       # PSU voltage set by hand to about the cell voltage
@@ -722,7 +815,7 @@ class MockBench:
 
     # load interface
     def set_current(self, amps):
-        if not 0 <= amps <= ABS_ELOAD_MAX_A:
+        if not 0 <= amps <= self.eload_max_A:
             raise ValueError('mock e-load setpoint out of range')
         self.load_A = amps
 
@@ -747,7 +840,8 @@ class MockBench:
             i_psu = self.psu_A if self.psu_on else 0.0   # PSU in CC (voltage limit above the cell)
             i_load = demand
             i_cell = i_psu - i_load
-            v = self.v_ocv + i_cell * self.r_ohm
+            v = (self.cell_model.terminal_V(i_cell) if self.cell_model is not None
+                 else self.v_ocv + i_cell * self.r_ohm)
         elif self.psu_on:
             # No cell: the PSU holds its set voltage and supplies only what the e-load sinks.
             i_psu = i_load = min(demand, self.psu_A)
@@ -758,6 +852,8 @@ class MockBench:
 
     def sample(self):
         self.t_ms += 100
+        if self.cell_model is not None:
+            self.cell_model.step(self._currents()[2], 0.1)   # the 100 ms since the previous sample
         i_psu, i_load, i_cell, v = self._currents()
         row = dict(host_s=self.clock(), t_ms=self.t_ms, i1_A=i_load, i2_A=i_psu, i3_A=i_cell,
                    vbus3_V=v, state='OK', src='HW', temp_C=self.temp_C, rtd_fault=self.rtd_fault)
@@ -776,10 +872,15 @@ def parse_args(argv=None):
                     help='Flashed firmware must report charging as positive (APS380 copy)')
     ap.add_argument('--confirm-psu-1A-vlimit', action='store_true',
                     help='Operator confirms: PSU set by hand to 1 A CC with voltage limit <= 4.18 V')
+    ap.add_argument('--confirm-10A-hardware', action='store_true',
+                    help='Operator confirms for --current-profile 10A on hardware: fuse rated for the 10 A path, '
+                         'wiring/connectors rated > 12 A, TA approval, operators ready to switch the e-load and PSU '
+                         'off. The ESP32 must also confirm PROFILE 10A before ARM')
     ap.add_argument('--confirm-fuse-and-operator', action='store_true',
                     help='Operator confirms: fuse in the cell path and a person ready to switch the PSU off')
-    for name, default in (('eload-max-A', 2.0), ('charge-max-A', 0.5), ('discharge-max-A', 0.5),
-                          ('v-min', 3.0), ('v-max', 4.18), ('slew-A-per-s', 5.0)):
+    for name in ('eload-max-A', 'charge-max-A', 'discharge-max-A'):   # default: STAGE_DEFAULTS[--current-profile]
+        ap.add_argument('--' + name, type=float)
+    for name, default in (('v-min', 3.0), ('v-max', 4.18), ('slew-A-per-s', 5.0)):
         ap.add_argument('--' + name, type=float, default=default)
     ap.add_argument('--eload-baud', type=int, choices=(4800, 9600, 19200, 38400), default=9600,
                     help='Must match the BK8500 front-panel setting (38400 is the fastest the 8500 offers)')
@@ -797,6 +898,19 @@ def parse_args(argv=None):
     ap.add_argument('--power-ratio', type=float,
                     help='TORCS mode: one pack-to-cell scaling r (fraction of the energy-equivalent load) instead of '
                          'experiment scale 0.06 x --demand-gain; 0.27 = the 11/25 load (see power_scaling.py)')
+    ap.add_argument('--charge-power-ratio', type=float,
+                    help='With --power-ratio: a separate ratio for regeneration (default = --power-ratio), so a '
+                         'larger discharge ratio does not raise the regen charge current (6A: 0.39 / 0.27, 10A: 0.65 / 0.27)')
+    ap.add_argument('--current-profile', choices=tuple(CURRENT_PROFILES), default='5A',
+                    help="Absolute current ceilings: 5A (approved bench envelope, default) or 10A (development: "
+                         "cell 10 A, e-load 12 A; MOCK ONLY until the 10 A protection is confirmed). Stage limits "
+                         "(--discharge-max-A etc.) are still given explicitly and must lie within the profile")
+    ap.add_argument('--mock-cell-model', choices=('fixed', 'ocv-rc'), default='fixed',
+                    help='MOCK ONLY: fixed = 3.6 V + 0.1 ohm (original mock); ocv-rc = candidate OCV(SOC) + R0 + RC '
+                         'polarisation for voltage-sag tests (starts at --mock-cell-soc, else --initial-soc)')
+    ap.add_argument('--mock-cell-soc', type=float,
+                    help='MOCK ONLY: starting SOC of the ocv-rc mock cell (default --initial-soc); lets a run '
+                         'without propulsion feedback use the ocv-rc cell')
     ap.add_argument('--unified-soc', action='store_true',
                     help='With --propulsion-feedback and --power-ratio: the measured cell SOC is the TORCS vehicle '
                          'battery state (APS380_CELL_SOC=1)')
@@ -824,10 +938,19 @@ def parse_args(argv=None):
                          'temperature_sop_candidate.json); an assumption, not a measurement')
     ap.add_argument('--mock-temperature-C', type=float,
                     help='MOCK ONLY: injected cell temperature of the mock bench (change it live with MOCK TEMP <C>)')
-    ap.add_argument('--charge-sop', action='store_true',
+    ap.add_argument('--charge-sop', action=argparse.BooleanOptionalAction, default=None,
                     help='MOCK ONLY (pending review for the physical bench): charge-side Rint SOP limits TORCS '
                          'regeneration (brake pedal and lift-off) so the cell charge request stays within the '
                          'voltage/current headroom (charge_sop_bench.json). Needs --propulsion-feedback')
+    ap.add_argument('--sop-current-basis', choices=('terminal', 'nominal'),
+                    help='MOCK ONLY for nominal: how the discharge SOP becomes TORCS availability. terminal = cell '
+                         'power at the predicted terminal voltage (original; the bench then requests ~V_term/V_nom of '
+                         'the SOP current); nominal = SOP current x V_nominal, the inverse of the demand conversion '
+                         '(full pedal requests the SOP current). Default: nominal for --current-profile 10A, else terminal')
+    ap.add_argument('--sop-voltage-guard', action=argparse.BooleanOptionalAction, default=None,
+                    help='MOCK ONLY: also limit discharge/charge availability from the measured terminal voltage so '
+                         'the cell stays 0.05 V inside the SOP voltage floor/ceiling (only lowers the model limits). '
+                         'Default: on for --current-profile 10A, else off')
     ap.add_argument('--charge-sop-config', type=Path, help='Charge SOP parameters (default bench/battery/charge_sop_bench.json)')
     ap.add_argument('--output-dir', type=Path)
     args = ap.parse_args(argv)
@@ -858,6 +981,15 @@ def parse_args(argv=None):
             ap.error(problem)
     if not (math.isfinite(args.demand_gain) and 0 < args.demand_gain <= 10):
         ap.error('--demand-gain must be in (0, 10]')
+    for key, value in STAGE_DEFAULTS[args.current_profile].items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+    if args.current_profile in RATIO_DEFAULTS and args.demand == 'torcs':
+        ratio, charge_ratio = RATIO_DEFAULTS[args.current_profile]
+        if args.power_ratio is None and args.demand_gain == 1.0:
+            args.power_ratio = ratio
+        if args.charge_power_ratio is None and args.power_ratio is not None and charge_ratio <= args.power_ratio:
+            args.charge_power_ratio = charge_ratio
     if args.power_ratio is not None:
         import power_scaling
         if args.demand != 'torcs':
@@ -866,6 +998,43 @@ def parse_args(argv=None):
             ap.error('--power-ratio replaces --demand-gain; give only one of them')
         if not (math.isfinite(args.power_ratio) and 0 < args.power_ratio <= power_scaling.MAX_POWER_RATIO):
             ap.error(f'--power-ratio must be in (0, {power_scaling.MAX_POWER_RATIO:g}]')
+        if args.charge_power_ratio is not None and not (
+                math.isfinite(args.charge_power_ratio) and 0 < args.charge_power_ratio <= args.power_ratio):
+            ap.error('--charge-power-ratio must be in (0, --power-ratio] (it may only lower the regen current)')
+    elif args.charge_power_ratio is not None:
+        ap.error('--charge-power-ratio goes with --power-ratio')
+    if args.device != 'mock' and not hardware_allowed(args.current_profile):
+        ap.error(f'--current-profile {args.current_profile} on hardware is prepared but DISABLED pending lab '
+                 'verification (fuse rating, ESP32 firmware PROFILE 10A reply on the real board, hardware checks); '
+                 'use --device mock')
+    if args.confirm_10A_hardware and not (args.current_profile == '10A' and args.device == 'hardware'):
+        ap.error('--confirm-10A-hardware goes with --device hardware --current-profile 10A')
+    if args.device == 'hardware' and args.current_profile == '10A' and not args.confirm_10A_hardware:
+        ap.error('--current-profile 10A on hardware needs --confirm-10A-hardware')
+    # 6A / 10A profiles: consistent SOP current basis, measured-voltage guard and the charge-side SOP are the
+    # defaults; the 5A profile keeps the original behaviour unless a mock run asks for them. (6A is mock-only;
+    # 10A on hardware is gated above.)
+    ten = args.current_profile in EV_SOP_PROFILES
+    explicit = args.sop_current_basis is not None or args.sop_voltage_guard is not None
+    if args.sop_current_basis is None:
+        args.sop_current_basis = 'nominal' if ten else 'terminal'
+    if args.sop_voltage_guard is None:
+        args.sop_voltage_guard = ten
+    if args.device != 'mock' and not ten and (args.sop_current_basis != 'terminal' or args.sop_voltage_guard):
+        ap.error('--sop-current-basis nominal and --sop-voltage-guard are for --device mock or the 10A profile only')
+    if explicit and not args.propulsion_feedback:
+        ap.error('--sop-current-basis/--sop-voltage-guard need --propulsion-feedback')
+    if ten and args.propulsion_feedback and args.charge_sop is None:
+        args.charge_sop = True        # 10A: regeneration limited by the charge-side SOP (mock only)
+    if args.mock_cell_model != 'fixed':
+        if args.device != 'mock':
+            ap.error('--mock-cell-model is for --device mock only')
+        if args.mock_cell_soc is None and args.initial_soc is None:
+            ap.error('--mock-cell-model ocv-rc needs --mock-cell-soc or --initial-soc (its starting SOC)')
+        if args.mock_cell_soc is not None and not 0 <= args.mock_cell_soc <= 1:
+            ap.error('--mock-cell-soc must be a fraction in [0, 1]')
+    elif args.mock_cell_soc is not None:
+        ap.error('--mock-cell-soc goes with --mock-cell-model ocv-rc')
     if args.unified_soc and not (args.propulsion_feedback and args.power_ratio is not None):
         ap.error('--unified-soc needs --propulsion-feedback and --power-ratio')
     if args.temperature_sop_candidate:
@@ -880,8 +1049,9 @@ def parse_args(argv=None):
     if args.mock_temperature_C is not None and args.device != 'mock':
         ap.error('--mock-temperature-C is for --device mock only')
     if args.charge_sop:
-        if args.device != 'mock':
-            ap.error('--charge-sop is for --device mock only (charging control not yet reviewed for the physical bench)')
+        if args.device != 'mock' and not ten:
+            ap.error('--charge-sop is for --device mock or the 10A profile only (charging control not yet reviewed '
+                     'for the 5A physical bench)')
         if not args.propulsion_feedback:
             ap.error('--charge-sop needs --propulsion-feedback')
     elif args.charge_sop_config is not None:
@@ -895,7 +1065,7 @@ def parse_args(argv=None):
     try:
         args.limits = BenchLimits(eload_max_A=args.eload_max_A, charge_max_A=args.charge_max_A,
                                   discharge_max_A=args.discharge_max_A, v_min=args.v_min, v_max=args.v_max,
-                                  slew_A_per_s=args.slew_A_per_s).validate()
+                                  slew_A_per_s=args.slew_A_per_s, profile=args.current_profile).validate()
     except ValueError as exc:
         ap.error(str(exc))
     if args.device == 'hardware':
@@ -927,7 +1097,8 @@ def start_torcs(args, out, feedback=None):
         # One scaling (power_scaling.py): the receiver applies r once, with the bench limits as its bounds,
         # so the telemetry/HUD cell demand is the bench demand (the bench gain is 1).
         import power_scaling
-        scaling_config, current_config, _summary = power_scaling.for_ratio(args.power_ratio, args.limits)
+        scaling_config, current_config, _summary = power_scaling.for_ratio(
+            args.power_ratio, args.limits, charge_ratio=getattr(args, 'charge_power_ratio', None))
         receiver = LiveReceiver(0, out / 'telemetry', demand_sink=demands, power_feedback=feedback,
                                 current_config=current_config, scaling_config=scaling_config)
     else:
@@ -972,13 +1143,18 @@ def start_torcs(args, out, feedback=None):
     return receiver, child, demand_fn
 
 
-def esp32_session(port, output_dir, link_factory=None, log=lambda msg: print('ESP32: ' + str(msg))):
+def esp32_session(port, output_dir, link_factory=None, log=lambda msg: print('ESP32: ' + str(msg)), send=()):
     """ESP32 reader for the bench: runs until the bench sets its stop_event (or the link fails).
 
     No time limit: the standalone monitor's --duration bound would end the sample stream mid-run
     (ESP32_STALE -> SAFE_HOLD with no samples to follow). The session is stopped in run()'s cleanup."""
     import esp32_monitor
-    esp_args = esp32_monitor.parse_args(['--port', port, '--send', 'HDR', '--output-dir', str(output_dir)])
+    argv = ['--port', port, '--send', 'HDR', '--output-dir', str(output_dir)]
+    for command in send:                       # e.g. 'PROFILE 10A' (10A hardware profile handshake)
+        argv += ['--send', command]
+    if send:
+        argv.append('--allow-state-commands')  # PROFILE 10A changes the firmware alarm limits
+    esp_args = esp32_monitor.parse_args(argv)
     kwargs = {} if link_factory is None else {'link_factory': link_factory}
     return esp32_monitor.Session(esp_args, log=log, until_stopped=True, **kwargs)
 
@@ -999,7 +1175,9 @@ def run(args):
             raise SystemExit(f'ERROR: {exc}\n--propulsion-feedback needs a valid OCV reference; nothing was started.')
         ocv_policy_source = 'ocv_reference'
         import battery_feedback as bf
-        sop_path = Path(args.sop_config or bf.DEFAULT_SOP_CONFIG)
+        default_sop = {'10A': bf.DEFAULT_SOP_CONFIG_10A, '6A': bf.DEFAULT_SOP_CONFIG_6A}.get(
+            args.limits.profile, bf.DEFAULT_SOP_CONFIG)
+        sop_path = Path(args.sop_config or default_sop)
         configured_params = bf.load_sop_parameters(sop_path)
         # The SOP may not assume more than this run's stage limits allow (tighter value wins; recorded).
         params, sop_constraints = bf.constrain_to_bench(configured_params, args.limits)
@@ -1025,8 +1203,16 @@ def run(args):
     out.mkdir(parents=True, exist_ok=True)
     session = None
     receiver = child = None
+    firmware_check = None                      # 10A hardware only: ESP32 PROFILE 10A handshake
     if args.device == 'mock':
-        bench = MockBench()
+        cell_model = None
+        if getattr(args, 'mock_cell_model', 'fixed') == 'ocv-rc':
+            _ref_path, ref = load_ocv_reference()
+            start = args.mock_cell_soc if args.mock_cell_soc is not None else args.initial_soc
+            cell_model = MockCell(ref.voltage, start)
+            args.mock_cell_info = dict(cell_model.describe(), initial_soc=start)
+            print('MOCK cell: candidate OCV(SOC) + R0 0.085 ohm + RC 0.05 ohm / 40 s (mock values, not validated)')
+        bench = MockBench(eload_max_A=CURRENT_PROFILES[args.limits.profile]['eload_max_A'], cell_model=cell_model)
         if args.mock_temperature_C is not None:
             bench.temp_C = args.mock_temperature_C
         load = bench
@@ -1038,8 +1224,16 @@ def run(args):
             last_mock[0] = time.perf_counter()
             return bench.sample()
     else:
-        session = esp32_session(args.esp32_port, out / 'esp32')
-        threading.Thread(target=session.read_loop, daemon=True, name='esp32').start()
+        if args.limits.profile == '10A':
+            # The firmware boots in PROFILE 5A: ask for 10A and verify the reply before ARM (firmware_profile.py).
+            import firmware_profile
+            firmware_check = firmware_profile.FirmwareProfileCheck('10A')
+        session = esp32_session(args.esp32_port, out / 'esp32',
+                                send=(firmware_check.command,) if firmware_check else ())
+        if firmware_check:
+            firmware_check.start()
+        threading.Thread(target=session.read_loop, daemon=True, name='esp32',
+                         kwargs={'on_line': firmware_check.on_line} if firmware_check else {}).start()
         # Wait briefly for the first ESP32 line so a dead link is reported at startup, not at ARM.
         deadline = time.perf_counter() + 3.0
         while time.perf_counter() < deadline and session.meta['stop_reason'] is None:
@@ -1069,6 +1263,11 @@ def run(args):
             return Sample.from_row(row, args.cell_positive)
 
     ctrl = BenchController(load, args.limits)
+    if firmware_check is not None:
+        firmware_check.on_change = lambda state, reason: (ctrl._event('FIRMWARE_PROFILE', state=state, reason=reason),
+                                                          print(f'ESP32 firmware PROFILE 10A check: {state} - {reason}'))
+        ctrl.arm_guard = lambda: firmware_check.arm_error(session.meta['stop_reason'])
+        ctrl._event('FIRMWARE_PROFILE', **firmware_check.snapshot())   # state so far (the reply may be in)
     readback = None
     if args.eload_readback_hz:
         import eload_readback
@@ -1108,13 +1307,17 @@ def run(args):
         policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state,
                                        temperature_model=temperature_model,
                                        temperature_source=(lambda: ctrl.last_sample) if temperature_model else None,
-                                       charge_parameters=charge_params)
+                                       charge_parameters=charge_params, current_basis=args.sop_current_basis,
+                                       voltage_guard={'margin_V': 0.05} if args.sop_voltage_guard else None,
+                                       measurement_source=lambda: ctrl.last_sample)
         # --unified-soc: every feedback packet also carries the measured cell SOC (APS380POWER2/4).
         # --charge-sop: every packet also carries the charge availability (APS380POWER3/4).
         feedback = PowerFeedback(policy, send_soc=bool(args.unified_soc), send_charge=charge_params is not None)
         feedback_info = {'soc_init': soc_init_record(args, initial, ocv_reference_path, ocv_policy.min_rest_s,
                                                      ocv_policy.reference_rest_s, continuation),
                          'sop_config': str(sop_path), 'sop_parameters': dataclasses.asdict(params),
+                         'sop_current_basis': args.sop_current_basis,
+                         'sop_voltage_guard': {'margin_V': 0.05} if args.sop_voltage_guard else None,
                          'sop_configured_parameters': dataclasses.asdict(configured_params),
                          'sop_runtime_constraints': sop_constraints,
                          'policy': policy.describe(), 'observer_stale_s': observer.stale_s}
@@ -1144,7 +1347,8 @@ def run(args):
     args.scaling_summary = None
     if getattr(args, 'power_ratio', None) is not None:
         import power_scaling
-        args.scaling_summary = power_scaling.for_ratio(args.power_ratio, args.limits)[2]
+        args.scaling_summary = power_scaling.for_ratio(
+            args.power_ratio, args.limits, charge_ratio=getattr(args, 'charge_power_ratio', None))[2]
         print(power_scaling.describe(args.scaling_summary))
     if args.demand == 'torcs':
         receiver, child, ctrl.demand_fn = start_torcs(args, out, feedback)
