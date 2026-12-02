@@ -71,6 +71,10 @@ ABS_PSU_MAX_A = 1.1
 # the fuse rating, the firmware PROFILE 10A reply on the real board and the hardware checks. Enabling it is a
 # deliberate one-line change after that verification.
 TEN_AMP_HARDWARE_ENABLED = False
+# 6A on the physical bench: allowed with --confirm-6A-hardware (operator: fuse, wiring, connectors and the PCB
+# current path rated for 7.5 A) and only after the ESP32 confirms PROFILE 6A (bench firmware v2,
+# APS380FW_bench_v2.ino) before ARM. PSU (1 A) and charge (1 A) ceilings are those of the 5A profile.
+FIRMWARE_HANDSHAKE_PROFILES = ('6A', '10A')
 
 
 def hardware_allowed(profile):
@@ -82,11 +86,12 @@ CURRENT_PROFILES = {
            'discharge_max_A': ABS_DISCHARGE_MAX_A, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': True},
     '10A': {'eload_max_A': 12.0, 'charge_max_A': ABS_CHARGE_MAX_A,
             'discharge_max_A': 10.0, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': False},
-    # 6A EV driving profile (MOCK ONLY): full pedal ~6.0 A (power ratio 0.39), regeneration unchanged (0.27).
+    # 6A EV driving profile: full pedal ~6.0 A (power ratio 0.39), regeneration unchanged (0.27). Hardware only
+    # with --confirm-6A-hardware and the ESP32 PROFILE 6A handshake (firmware v2).
     # With the default SOP (R 0.11 ohm, 3.0 V floor) full propulsion stays available down to ~42 % SOC and
     # then derates progressively. Ceilings: cell 6.5 A, e-load 7.5 A (PSU 1 A + 6.5 A); charge/PSU unchanged.
     '6A': {'eload_max_A': 7.5, 'charge_max_A': ABS_CHARGE_MAX_A,
-           'discharge_max_A': 6.5, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': False},
+           'discharge_max_A': 6.5, 'psu_max_A': ABS_PSU_MAX_A, 'hardware': True},
 }
 # Profiles whose propulsion SOP uses the nominal current basis, the measured-voltage guard and (with propulsion
 # feedback) the charge-side SOP by default. The 5A profile keeps the original 11/30 behaviour.
@@ -259,7 +264,7 @@ class BenchController:
         self.last_cmd_s = None
         self.last_command = {}
         # Optional extra ARM precondition: callable -> None (ok) or a reason string (ARM rejected). None for the
-        # 5A profile; the 10A hardware profile uses the ESP32 firmware PROFILE 10A handshake (firmware_profile.py).
+        # 5A profile; the 6A / 10A hardware profiles use the ESP32 firmware PROFILE handshake (firmware_profile.py).
         self.arm_guard = None
 
     # ---- operator requests ----
@@ -880,6 +885,11 @@ def parse_args(argv=None):
                     help='Operator confirms for --current-profile 10A on hardware: fuse rated for the 10 A path, '
                          'wiring/connectors rated > 12 A, TA approval, operators ready to switch the e-load and PSU '
                          'off. The ESP32 must also confirm PROFILE 10A before ARM')
+    ap.add_argument('--confirm-6A-hardware', action='store_true',
+                    help='Operator confirms for --current-profile 6A on hardware: fuse, wiring, connectors and the PCB '
+                         'current path rated for 7.5 A (e-load) / 6.5 A (cell), operators ready to switch the e-load '
+                         'and PSU off, ESP32 flashed with bench firmware v2. The ESP32 must also confirm PROFILE 6A '
+                         'before ARM')
     ap.add_argument('--confirm-fuse-and-operator', action='store_true',
                     help='Operator confirms: fuse in the cell path and a person ready to switch the PSU off')
     for name in ('eload-max-A', 'charge-max-A', 'discharge-max-A'):   # default: STAGE_DEFAULTS[--current-profile]
@@ -906,7 +916,8 @@ def parse_args(argv=None):
                     help='With --power-ratio: a separate ratio for regeneration (default = --power-ratio), so a '
                          'larger discharge ratio does not raise the regen charge current (6A: 0.39 / 0.27, 10A: 0.65 / 0.27)')
     ap.add_argument('--current-profile', choices=tuple(CURRENT_PROFILES), default='5A',
-                    help="Absolute current ceilings: 5A (approved bench envelope, default) or 10A (development: "
+                    help="Absolute current ceilings: 5A (approved bench envelope, default), 6A (cell 6.5 A, e-load "
+                         "7.5 A; hardware with --confirm-6A-hardware and bench firmware v2) or 10A (development: "
                          "cell 10 A, e-load 12 A; MOCK ONLY until the 10 A protection is confirmed). Stage limits "
                          "(--discharge-max-A etc.) are still given explicitly and must lie within the profile")
     ap.add_argument('--mock-cell-model', choices=('fixed', 'ocv-rc'), default='fixed',
@@ -1022,13 +1033,17 @@ def parse_args(argv=None):
         ap.error(f'--current-profile {args.current_profile} on hardware is prepared but DISABLED pending lab '
                  'verification (fuse rating, ESP32 firmware PROFILE 10A reply on the real board, hardware checks); '
                  'use --device mock')
+    if args.confirm_6A_hardware and not (args.current_profile == '6A' and args.device == 'hardware'):
+        ap.error('--confirm-6A-hardware goes with --device hardware --current-profile 6A')
+    if args.device == 'hardware' and args.current_profile == '6A' and not args.confirm_6A_hardware:
+        ap.error('--current-profile 6A on hardware needs --confirm-6A-hardware (and bench firmware v2: PROFILE 6A)')
     if args.confirm_10A_hardware and not (args.current_profile == '10A' and args.device == 'hardware'):
         ap.error('--confirm-10A-hardware goes with --device hardware --current-profile 10A')
     if args.device == 'hardware' and args.current_profile == '10A' and not args.confirm_10A_hardware:
         ap.error('--current-profile 10A on hardware needs --confirm-10A-hardware')
     # 6A / 10A profiles: consistent SOP current basis, measured-voltage guard and the charge-side SOP are the
-    # defaults; the 5A profile keeps the original behaviour unless a mock run asks for them. (6A is mock-only;
-    # 10A on hardware is gated above.)
+    # defaults; the 5A profile keeps the original behaviour unless a mock run asks for them. (6A and 10A on
+    # hardware are gated above.)
     ten = args.current_profile in EV_SOP_PROFILES
     explicit = args.sop_current_basis is not None or args.sop_voltage_guard is not None
     if args.sop_current_basis is None:
@@ -1074,7 +1089,7 @@ def parse_args(argv=None):
         ap.error('--mock-temperature-C is for --device mock only')
     if args.charge_sop:
         if args.device != 'mock' and not ten:
-            ap.error('--charge-sop is for --device mock or the 10A profile only (charging control not yet reviewed '
+            ap.error('--charge-sop is for --device mock or the 6A/10A profiles only (charging control not yet reviewed '
                      'for the 5A physical bench)')
         if not args.propulsion_feedback:
             ap.error('--charge-sop needs --propulsion-feedback')
@@ -1279,7 +1294,7 @@ def run(args):
     out.mkdir(parents=True, exist_ok=True)
     session = None
     receiver = child = None
-    firmware_check = None                      # 10A hardware only: ESP32 PROFILE 10A handshake
+    firmware_check = None                      # 6A / 10A hardware: ESP32 PROFILE handshake before ARM
     if args.device == 'mock':
         cell_model = None
         if getattr(args, 'mock_cell_model', 'fixed') == 'ocv-rc':
@@ -1300,10 +1315,10 @@ def run(args):
             last_mock[0] = time.perf_counter()
             return bench.sample()
     else:
-        if args.limits.profile == '10A':
-            # The firmware boots in PROFILE 5A: ask for 10A and verify the reply before ARM (firmware_profile.py).
+        if args.limits.profile in FIRMWARE_HANDSHAKE_PROFILES:
+            # The firmware boots in PROFILE 5A: ask for 6A / 10A and verify the reply before ARM (firmware_profile.py).
             import firmware_profile
-            firmware_check = firmware_profile.FirmwareProfileCheck('10A')
+            firmware_check = firmware_profile.FirmwareProfileCheck(args.limits.profile)
         session = esp32_session(args.esp32_port, out / 'esp32',
                                 send=(firmware_check.command,) if firmware_check else ())
         if firmware_check:
@@ -1333,7 +1348,7 @@ def run(args):
     ctrl = BenchController(load, args.limits)
     if firmware_check is not None:
         firmware_check.on_change = lambda state, reason: (ctrl._event('FIRMWARE_PROFILE', state=state, reason=reason),
-                                                          print(f'ESP32 firmware PROFILE 10A check: {state} - {reason}'))
+                                                          print(f'ESP32 firmware PROFILE {args.limits.profile} check: {state} - {reason}'))
         ctrl.arm_guard = lambda: firmware_check.arm_error(session.meta['stop_reason'])
         ctrl._event('FIRMWARE_PROFILE', **firmware_check.snapshot())   # state so far (the reply may be in)
     readback = None

@@ -1,5 +1,8 @@
 # ESP32 battery sensing firmware (APS380 copy)
 
+> **Old-wiring build. Do not flash it on the new-PCB bench board.** The firmware for the current bench
+> (5A/6A/10A profiles, RTD enabled) is in [`../esp32_bench`](../esp32_bench/README.md).
+
 Copy of the teammate's ESP32 battery-monitor firmware, received on 2026-11-25.
 The `DATA` header of this source matches the 18-column `HDR` reported by the board that day.
 

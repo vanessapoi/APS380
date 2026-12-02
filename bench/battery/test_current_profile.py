@@ -374,14 +374,15 @@ class SixAmpProfileTests(unittest.TestCase):
                 parse(SIX + extra)
         self.assertIsNone(parse(SIX).power_ratio)                   # manual demand: no TORCS scaling
 
-    def test_6a_is_mock_only(self):
+    def test_6a_hardware_needs_its_confirmation(self):
         hw = ['--device', 'hardware', '--esp32-port', 'COM7', '--eload-port', 'COM13', '--confirm-psu-1A-vlimit',
               '--confirm-fuse-and-operator', '--current-profile', '6A']
         with self.assertRaises(SystemExit):
-            parse(hw)
+            parse(hw)                                                # no --confirm-6A-hardware
         from unittest import mock
         with mock.patch.object(b, 'TEN_AMP_HARDWARE_ENABLED', True), self.assertRaises(SystemExit):
-            parse(hw)
+            parse(hw)                                                # the 10A switch does not unlock 6A
+        self.assertEqual(parse(hw + ['--confirm-6A-hardware']).limits.discharge_max_A, 6.5)
 
     def test_5a_and_10a_defaults_are_unchanged(self):
         a5 = parse(['--device', 'mock'])

@@ -225,7 +225,10 @@ class SafetyGuardTests(unittest.TestCase):
         self.parse(['--port', 'COM4', '--send', 'PROFILE 10A'])          # changes firmware state
         args = m.parse_args(['--port', 'COM4', '--allow-state-commands', '--send', 'profile 10a'])
         self.assertEqual(args.send, ['PROFILE 10A'])
-        for command in ('PROFILE 20A', 'PROFILE 10', 'PROFILE10A'):
+        self.parse(['--port', 'COM4', '--send', 'PROFILE 6A'])           # 6A (bench build v2): also a state change
+        args = m.parse_args(['--port', 'COM4', '--allow-state-commands', '--send', 'profile 6a'])
+        self.assertEqual(args.send, ['PROFILE 6A'])
+        for command in ('PROFILE 20A', 'PROFILE 10', 'PROFILE10A', 'PROFILE 7A'):
             with self.subTest(command=command):
                 self.parse(['--port', 'COM4', '--allow-state-commands', '--send', command])
 

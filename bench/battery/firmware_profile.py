@@ -1,7 +1,9 @@
-"""ESP32 firmware current-profile handshake for the bench (--current-profile 10A on hardware).
+"""ESP32 firmware current-profile handshake for the bench (--current-profile 6A / 10A on hardware).
 
 The APS380 bench firmware (new-PCB build with selectable limit profiles) boots in PROFILE 5A. The bench sends
-`PROFILE 10A` when it opens the ESP32 link; the firmware answers with one INFO line (printProfile):
+`PROFILE 6A` / `PROFILE 10A` when it opens the ESP32 link; the firmware answers with one INFO line (printProfile).
+PROFILE 6A exists only in the v2 bench build (APS380FW_bench_v2.ino); the build flashed on 2026-11-30 answers
+"PROFILE: unknown '6A'", which blocks ARM. Example (10A):
 
     INFO,<t_ms>,PROFILE 10A selected: PSU 2.0 A | warn/crit e-load 12.40/13.20 A, PSU 2.10/2.40 A,
                 cell discharge 10.40/11.20 A, cell charge 2.10/2.40 A
@@ -17,9 +19,13 @@ import re
 import threading
 import time
 
-# Alarm limits the bench firmware source (APS380FW_bench.ino, PROFILES[]) reports for PROFILE 10A.
+# Alarm limits the bench firmware source (APS380FW_bench_v2.ino, PROFILES[]) reports for each profile.
 # (warn, crit) in A, in the order the firmware prints them.
+#   6A: envelope PSU 1 A, e-load 0..7.5 A, cell +1 / -6.5 A (battery_bench CURRENT_PROFILES['6A']); same margins as
+#       the 5A row (warn +0.2 A, crit +0.6 A); PSU and charge limits equal the 5A ones.
 EXPECTED_LIMITS = {
+    '6A': {'psu_nominal_A': 1.0, 'eload': (7.70, 8.10), 'psu': (1.05, 1.20),
+           'cell_discharge': (6.70, 7.10), 'cell_charge': (1.05, 1.20)},
     '10A': {'psu_nominal_A': 2.0, 'eload': (12.40, 13.20), 'psu': (2.10, 2.40),
             'cell_discharge': (10.40, 11.20), 'cell_charge': (2.10, 2.40)},
 }

@@ -16,6 +16,11 @@ FIVE = ('PROFILE 5A selected: PSU 1.0 A | warn/crit e-load 6.20/6.60 A, PSU 1.05
         'cell discharge 5.20/5.60 A, cell charge 1.05/1.20 A')
 BOOT5 = ('PROFILE 5A active at boot (default; PROFILE 10A selects 10A): PSU 1.0 A | warn/crit e-load 6.20/6.60 A, '
          'PSU 1.05/1.20 A, cell discharge 5.20/5.60 A, cell charge 1.05/1.20 A')
+# Bench firmware v2 (APS380FW_bench_v2.ino) printProfile() for PROFILE 6A, and the reply of the build flashed on
+# 2026-11-30, which has no 6A row.
+SIX = ('PROFILE 6A selected: PSU 1.0 A | warn/crit e-load 7.70/8.10 A, PSU 1.05/1.20 A, '
+       'cell discharge 6.70/7.10 A, cell charge 1.05/1.20 A')
+SIX_OLD_FIRMWARE = "PROFILE: unknown '6A' (use PROFILE 5A or PROFILE 10A); still 5A"
 
 
 class Clock:
@@ -266,6 +271,77 @@ class HardwareGateTests(unittest.TestCase):
                              ('terminal', False, False))
             with self.assertRaises(SystemExit):
                 b.parse_args(five + ['--sop-voltage-guard'])
+
+
+class SixAmpHandshakeTests(unittest.TestCase):
+    def check(self):
+        self.clock = Clock()
+        c = fp.FirmwareProfileCheck('6A', clock=self.clock)
+        c.start()
+        return c
+
+    def test_v2_firmware_reply_verifies(self):
+        c = self.check()
+        self.assertEqual(c.command, 'PROFILE 6A')
+        c.on_line(*info(SIX))
+        self.assertIsNone(c.arm_error())
+
+    def test_flashed_firmware_without_6a_blocks_arm(self):
+        c = self.check()
+        c.on_line(*info(SIX_OLD_FIRMWARE))
+        self.assertIn('rejected', c.arm_error())
+
+    def test_wrong_limits_or_profile_block_arm(self):
+        for reply in (SIX.replace('7.10', '7.60'), SIX.replace('6A', '5A', 1), FIVE, GOOD):
+            c = self.check()
+            c.on_line(*info(reply))
+            self.assertIsNotNone(c.arm_error(), reply)
+
+    def test_session_sends_profile_6a(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        link = FirmwareLink(reply=SIX)
+        check = fp.FirmwareProfileCheck('6A', timeout_s=0.5)
+        session = b.esp32_session('COM98', Path(tmp.name), link_factory=lambda port: link, log=lambda msg: None,
+                                  send=(check.command,))
+        check.start()
+        thread = threading.Thread(target=session.read_loop, kwargs={'on_line': check.on_line}, daemon=True)
+        thread.start()
+        time.sleep(0.3)
+        result = check.arm_error(session.meta['stop_reason'])
+        session.stop_event.set()
+        thread.join(5)
+        self.assertIn('PROFILE 6A' + chr(10), link.written)
+        self.assertIsNone(result)
+
+
+class SixAmpHardwareGateTests(unittest.TestCase):
+    SIX6 = ['--current-profile', '6A', '--demand', 'torcs', '--propulsion-feedback', '--initial-soc', '0.5']
+
+    def test_6a_hardware_needs_the_operator_confirmation(self):
+        with self.assertRaises(SystemExit):
+            b.parse_args(HW + self.SIX6)
+        args = b.parse_args(HW + self.SIX6 + ['--confirm-6A-hardware'])
+        self.assertEqual((args.limits.profile, args.limits.discharge_max_A, args.limits.eload_max_A,
+                          args.limits.charge_max_A, args.limits.psu_max_A, args.limits.v_min, args.limits.v_max),
+                         ('6A', 6.5, 7.5, 1.0, 1.1, 3.0, 4.18))
+        self.assertEqual((args.power_ratio, args.charge_power_ratio), (0.39, 0.27))
+        self.assertEqual((args.sop_current_basis, args.sop_voltage_guard, args.charge_sop), ('nominal', True, True))
+        self.assertIn('6A', b.FIRMWARE_HANDSHAKE_PROFILES)
+        for extra in (['--discharge-max-A', '6.6'], ['--eload-max-A', '7.6'], ['--charge-max-A', '1.1']):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                b.parse_args(HW + self.SIX6 + ['--confirm-6A-hardware'] + extra)
+
+    def test_6a_confirmation_only_with_6a_hardware(self):
+        for argv in (HW + ['--confirm-6A-hardware'], ['--device', 'mock', '--confirm-6A-hardware'] + self.SIX6,
+                     HW + TEN + ['--confirm-6A-hardware']):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                b.parse_args(argv)
+
+    def test_10a_stays_blocked(self):
+        self.assertFalse(b.TEN_AMP_HARDWARE_ENABLED)
+        with self.assertRaises(SystemExit):
+            b.parse_args(HW + TEN + FEEDBACK + ['--confirm-10A-hardware'])
 
 
 if __name__ == '__main__':
