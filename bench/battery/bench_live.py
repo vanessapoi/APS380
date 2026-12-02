@@ -157,7 +157,10 @@ TELEMETRY_FIELDS = ('received_qpc_s', 'time_s', 'speed_mps', 'longitudinal_mps',
                     # literature-based temperature SOP candidate (mock/simulation only; absent otherwise)
                     'sop_temperature_model', 'sop_temperature_label', 'sop_temperature_input_C',
                     'sop_temperature_status', 'sop_temperature_k', 'sop_r_cell_ohm', 'sop_r_fixed_ohm',
-                    'sop_r_effective_ohm', 'sop_temperature_range_C', 'sop_binding')
+                    'sop_r_effective_ohm', 'sop_temperature_range_C', 'sop_binding',
+                    # measured-voltage guard, SOP current basis and charge-side SOP (6A/10A or mock options)
+                    'sop_measured_guard_A', 'sop_current_basis', 'charge_sop_max_charge_A', 'charge_sop_binding',
+                    'vehicle_charge_requested_fraction', 'vehicle_charge_applied_fraction')
 
 
 class EnergyTotals:
@@ -448,7 +451,12 @@ class BenchLive:
         if kind == 'HDR':
             self.columns = payload
         elif kind == 'DATA':
-            self.buf.esp32.append(dict(payload, host_s=host_s))
+            row = dict(payload, host_s=host_s)
+            self.buf.esp32.append(row)
+            for listener in self.listeners:              # optional hook (whole-run trends); others skip it
+                hook = getattr(listener, 'on_esp32', None)
+                if hook is not None:
+                    hook(row)
         elif kind == 'EVENT':
             event = dict(payload, host_s=host_s)
             if event['action'] in ('SET', 'STILL_ACTIVE'):
@@ -650,7 +658,15 @@ class BenchLive:
                'soc_budget_constraint_A': t('sop_soc_budget_constraint_A', 'A', 'estimate'),
                'ocv_candidate_V': t('sop_ocv_candidate_V', 'V', 'estimate', note='model OCV, not a measurement'),
                'model_valid': t('sop_model_valid', '', 'estimate'), 'reason': t('sop_reason', '', 'estimate'),
-               'temperature_candidate': self._temperature_candidate(tel, t)}
+               'temperature_candidate': self._temperature_candidate(tel, t),
+               # Present only when the run uses them (6A/10A or the mock options); unavailable otherwise.
+               'measured_guard_A': t('sop_measured_guard_A', 'A', 'estimate',
+                                     note='measured-voltage guard: discharge current reaching V_min + margin'),
+               'current_basis': t('sop_current_basis', '', 'computed'),
+               'charge': {'max_charge_A': t('charge_sop_max_charge_A', 'A', 'estimate'),
+                          'binding': t('charge_sop_binding', '', 'computed'),
+                          'requested_fraction': t('vehicle_charge_requested_fraction', 'fraction', 'estimate'),
+                          'applied_fraction': t('vehicle_charge_applied_fraction', 'fraction', 'commanded')}}
         cause = self.limit_cause(tel, lim['limited_fraction']) if tel else None
         propulsion = {'requested_fraction': t('vehicle_limit_requested_fraction', 'fraction', 'estimate'),
                       'applied_fraction': t('vehicle_limit_applied_fraction', 'fraction', 'commanded',

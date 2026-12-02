@@ -161,6 +161,63 @@ class SocEventCounter:
                 'missing_episodes': self.missing_episodes}
 
 
+class RunTrends:
+    """bench_live listener: whole-run trends for the Page 1 bottom graphs, one point per STEP_S.
+
+    cell SOC (the logged measured_soc: Coulomb count, the Unified SOC when enabled), ESP32 cell temperature (valid
+    RTD readings) or the injected MOCK temperature, and the first moment the SOP limited propulsion (limiter ACTIVE
+    and requested fraction below the analysis threshold), taken from the logged telemetry, never inferred from SOC.
+    The run start is the bench RUNNING event; without it (the reader skipped the start) the first value read.
+    """
+    STEP_S = 1.0
+
+    def __init__(self):
+        self.on_reset('run')
+
+    def on_reset(self, reason):
+        if reason in ('run', 'control'):
+            self.run_start = None
+        if reason in ('run', 'telemetry'):
+            self.soc, self.injected, self.sop_onset = [], [], None
+            self._last_soc = self._last_inj = None
+        if reason in ('run', 'esp32'):
+            self.temp, self._last_temp = [], None
+
+    def on_control(self, record):
+        if record.get('event') == 'RUNNING' and self.run_start is None and bl._finite(record.get('host_s')):
+            self.run_start = record['host_s']
+
+    def on_telemetry(self, row):
+        host = row.get('received_qpc_s')
+        if not bl._finite(host):
+            return
+        soc = row.get('measured_soc')
+        if bl._finite(soc) and (self._last_soc is None or host - self._last_soc >= self.STEP_S):
+            self.soc.append((host, 100.0 * soc))
+            self._last_soc = host
+        inj = row.get('sop_temperature_input_C')
+        if bl._finite(inj) and (self._last_inj is None or host - self._last_inj >= self.STEP_S):
+            self.injected.append((host, inj))
+            self._last_inj = host
+        requested = row.get('vehicle_limit_requested_fraction')
+        if (self.sop_onset is None and row.get('vehicle_limit_state') == 'ACTIVE' and bl._finite(requested)
+                and requested < bl.ANALYSIS_SETTINGS['limited_fraction']):
+            self.sop_onset = (host, 100.0 * soc if bl._finite(soc) else None, requested)
+
+    def on_esp32(self, row):
+        host = row.get('host_s')
+        if bl._finite(host) and bl.temperature_valid(row) and (
+                self._last_temp is None or host - self._last_temp >= self.STEP_S):
+            self.temp.append((host, row['temp_C']))
+            self._last_temp = host
+
+    def snapshot(self):
+        firsts = [s[0][0] for s in (self.soc, self.temp, self.injected) if s]
+        start = self.run_start if self.run_start is not None else (min(firsts) if firsts else None)
+        return {'start': start, 'from_running': self.run_start is not None, 'soc': list(self.soc),
+                'temp': list(self.temp), 'injected': list(self.injected), 'sop_onset': self.sop_onset}
+
+
 def torcs_status(snap):
     stream = snap['health']['streams']['telemetry']
     if stream['last_host_s'] is None:
@@ -248,6 +305,9 @@ class Page1Model:
             tiles['soc'] = dict(soc, title='CELL SOC (CC ESTIMATE)', bar=fraction_of(snap['soc']['cc_soc']),
                                 sub=short_state(soc) or 'ESTIMATE')
         prop = bd.value_view(snap['propulsion']['applied_fraction'], '.0f', 100.0, '%', status)
+        applied = snap['propulsion']['applied_fraction'].get('value')
+        if prop['state'] != 'na' and bl._finite(applied):
+            prop['text'] = propulsion_pct(applied)          # 99.8 % is not rounded up to 100 %
         sop = bd.value_view(snap['sop']['max_discharge_W'], '.1f', 1.0, 'W', status)
         tiles['propulsion'] = dict(prop, title='AVAILABLE PROPULSION',
                                    bar=fraction_of(snap['propulsion']['applied_fraction']),
@@ -274,10 +334,11 @@ class Page1Model:
         tiles['drive'] = cls.drive(snap, status)
         cards = cls.cards(snap, status, cell_kind, uni)
         chips = [bd.MainPageModel.esp32_status(snap), torcs_status(snap), bd.MainPageModel.bench_status(snap, status),
-                 bd.MainPageModel.propulsion_status(snap)]
+                 minor_propulsion_chip(bd.MainPageModel.propulsion_status(snap), snap)]
         scope = bd.MathPageModel.scope(snap)
         return {'status': status, 'tiles': tiles, 'cards': cards, 'chips': chips + [scope],
-                'alert': alert_of(chips, mode), 'unified': uni, 'scaling': scaling_line(snap, ctx.get('scaling'))}
+                'alert': alert_of(chips, mode), 'unified': uni, 'scaling': scaling_line(snap, ctx.get('scaling')),
+                'limit': sop_limit_view(snap, config_params(ctx.get('config'))['sop'])}
 
     @staticmethod
     def drive(snap, status):
@@ -365,6 +426,176 @@ def binding_constraint(sop, params=None):
     label = {'VOLTAGE_FLOOR': 'VOLTAGE FLOOR', 'SOC_RESERVE': 'SOC RESERVE', 'MAX_DISCHARGE': 'MAX DISCHARGE',
              'TEMPERATURE': 'TEMPERATURE GATE (0 A)', 'UNKNOWN': 'UNKNOWN'}[binding]
     return {'binding': binding, 'label': label, 'allowed': allowed, 'bars': bars, 'inferred_imax': inferred}
+
+
+LIMIT_TITLES = {
+    'NONE': 'NO LIMITATION', 'DISCHARGE_VOLTAGE': 'DISCHARGE VOLTAGE LIMITED', 'CURRENT': 'CURRENT LIMITED',
+    'POWER': 'SOP POWER LIMITED', 'TEMPERATURE': 'TEMPERATURE LIMITED', 'SOC_RESERVE': 'SOC RESERVE LIMITED',
+    'CHARGE': 'CHARGE VOLTAGE / HIGH-SOC REGEN LIMITED', 'MULTIPLE': 'MULTIPLE LIMITS ACTIVE',
+    'UNAVAILABLE': 'FAULT / SOP UNAVAILABLE', 'UNKNOWN': 'LIMITED (CAUSE NOT IDENTIFIED)'}
+LIMIT_SHORT = {'DISCHARGE_VOLTAGE': 'discharge voltage', 'CURRENT': 'current ceiling', 'POWER': 'SOP power',
+               'TEMPERATURE': 'temperature', 'SOC_RESERVE': 'SOC reserve', 'CHARGE': 'regen (charge voltage)',
+               'UNKNOWN': 'other'}
+LIMIT_ROLE = {'NONE': 'good', 'DISCHARGE_VOLTAGE': 'warning', 'CURRENT': 'warning', 'POWER': 'warning',
+              'TEMPERATURE': 'serious', 'SOC_RESERVE': 'warning', 'CHARGE': 'warning', 'MULTIPLE': 'serious',
+              'UNAVAILABLE': 'critical', 'UNKNOWN': 'warning'}
+# Display only: a propulsion (or regen) reduction below this is shown as MINOR, not as a warning. The SOP and the
+# limiter are unchanged; the analysis threshold (limited_fraction 0.999) still decides what counts as limited.
+MINOR_REDUCTION = 0.01
+# Page 1 propulsion graph: shading opacity by reduction (1 - applied fraction), display only.
+LIMIT_SHADE_LEVELS = ((0.0, 0.01, 0.05), (0.01, 0.05, 0.12), (0.05, 0.20, 0.22), (0.20, 1.01, 0.34))
+TEMPERATURE_SOP_ZERO = 'TEMPERATURE_OUTSIDE_LITERATURE_RANGE'
+
+
+def propulsion_limit_kind(row, cut=None):
+    """Display only: why one telemetry row's propulsion is below 1, for the Page 1 shading.
+
+    'SOP'   genuine SOP derating: limiter ACTIVE, SOP model valid (or not logged, older runs) and the SOP asked < cut;
+            also the Mock temperature SOP outside its range, which deliberately sets the SOP to 0.
+    'FAULT' limiter fault latch (FAULT_*): propulsion cut by the limiter state, RESET POWER required.
+    None    full propulsion, start-up (WAITING / OFF) or SOP not valid yet (e.g. bench safe hold before the run).
+    The logged fractions are only read; nothing here changes the limiter or the SOP.
+    """
+    cut = bl.ANALYSIS_SETTINGS['limited_fraction'] if cut is None else cut
+    applied = row.get('vehicle_limit_applied_fraction')
+    if not bl._finite(applied) or applied >= cut:
+        return None
+    state = row.get('vehicle_limit_state')
+    if isinstance(state, str) and state.startswith('FAULT'):
+        return 'FAULT'
+    requested = row.get('vehicle_limit_requested_fraction')
+    if state != 'ACTIVE' or not bl._finite(requested) or requested >= cut:
+        return None
+    valid = row.get('sop_model_valid')
+    if valid is False or valid == 0:
+        return 'SOP' if row.get('sop_temperature_status') == TEMPERATURE_SOP_ZERO else None
+    return 'SOP'
+
+
+def propulsion_pct(fraction):
+    """Percent text for a propulsion fraction: one decimal between 95 and 99.95 %, so 99.8 % is not shown as 100."""
+    pct = 100.0 * fraction
+    return f'{pct:.1f}' if 95.0 <= pct < 99.95 else f'{pct:.0f}'
+
+
+def sop_limit_view(snap, params=None, cut=None):
+    """Page 1 'SOP limiting reason': which constraint the live SOP / limiter actually applies right now.
+
+    Only logged controller/model state is used (limiter state, requested fractions, the SOP currents, the SOP
+    current basis and the reason/binding fields); nothing is inferred from SOC.
+      - Nominal current basis (6A/10A): the SOP current is what full pedal requests, so the binding current
+        constraint (voltage floor, measured-voltage guard, current ceiling, SOC reserve) is the cause.
+      - Terminal-voltage basis (the original 5A path, also runs that did not log the basis): the limit is the SOP
+        POWER = allowed current x predicted terminal voltage, compared with the demand power. It is reported as
+        SOP POWER LIMITED with the binding current constraint and the predicted terminal voltage, because the
+        current request itself stays below that current.
+    Temperature is reported as limiting only when the temperature SOP model is active and really lowered the
+    allowed current. A reduction below MINOR_REDUCTION is marked MINOR (neutral colour).
+    """
+    cut = bl.ANALYSIS_SETTINGS['limited_fraction'] if cut is None else cut
+    sop, prop, cell = snap['sop'], snap['propulsion'], snap['cell']
+
+    def num(r):
+        v = (r or {}).get('value')
+        return v if bl._finite(v) else None
+
+    def word(r):
+        v = (r or {}).get('value')
+        return v if isinstance(v, str) and v else None
+
+    cand = sop.get('temperature_candidate')
+    temp_status = word((cand or {}).get('status'))
+    k = num((cand or {}).get('k'))
+    if cand:
+        t_in = num(cand.get('input_C'))
+        temp_line = ('Temperature SOP: MOCK literature candidate · input ' +
+                     (f'{t_in:.1f} °C (injected, not measured)' if t_in is not None else (temp_status or 'no input')) +
+                     (f' · R×{k:.2f}' if k is not None else ''))
+    else:
+        rtd = num(cell.get('temperature_C'))
+        temp_line = (f'Temperature {rtd:.1f} °C (RTD, uncalibrated): monitoring only, not used by the SOP'
+                     if rtd is not None else 'Temperature: no reading · not used by the SOP')
+
+    stale = bool((prop.get('limiter_state') or {}).get('stale'))
+
+    def out(kind, detail, items=(), minor=False):
+        return {'kind': kind, 'title': LIMIT_TITLES[kind] + (' · MINOR' if minor else ''), 'minor': minor,
+                'role': 'neutral' if minor else LIMIT_ROLE[kind], 'stale': stale,
+                'detail': detail + (' (last value)' if stale else ''), 'items': list(items), 'temperature': temp_line}
+
+    state = word(prop.get('limiter_state'))
+    if state is None:
+        return out('UNAVAILABLE', 'no SOP feedback in this run (feedback off or not started)')
+    if state != 'ACTIVE':
+        hint = ' — RESET POWER required' if state.startswith('FAULT') else ''
+        return out('UNAVAILABLE', f'propulsion limiter {state}{hint}')
+    reason = word(sop.get('reason')) or ''
+    if (sop.get('model_valid') or {}).get('value') is False:
+        if cand and temp_status == 'TEMPERATURE_OUTSIDE_LITERATURE_RANGE':
+            return out('TEMPERATURE', 'temperature outside the model range: SOP 0 (MOCK candidate)')
+        return out('UNAVAILABLE', reason[:90] or 'SOP model invalid')
+
+    items, minors = [], []
+    requested = num(prop.get('requested_fraction'))
+    allowed, iv, isoc = num(sop.get('max_discharge_A')), num(sop.get('voltage_constraint_A')), \
+        num(sop.get('soc_budget_constraint_A'))
+    watts = num(sop.get('max_discharge_W'))
+    guard = num(sop.get('measured_guard_A'))
+    basis = word(sop.get('current_basis')) or 'terminal'
+    imax = (params or {}).get('maximum_discharge_A')
+    imax = imax if bl._finite(imax) else None
+    if requested is not None and requested < cut and allowed is not None:
+        tol = 1e-6 + 1e-6 * abs(allowed)
+        pct = f'{propulsion_pct(requested)} % propulsion'
+        if reason == 'MEASURED_VOLTAGE_GUARD' or (guard is not None and abs(guard - allowed) <= tol):
+            kind, constraint = 'DISCHARGE_VOLTAGE', 'measured-voltage guard'
+        elif iv is not None and abs(iv - allowed) <= tol:
+            temp_cut = bool(cand) and temp_status == 'VALID' and k is not None and k > 1.0 + 1e-9
+            kind, constraint = (('TEMPERATURE', f'R(T) ×{k:.2f} voltage floor') if temp_cut else
+                                ('DISCHARGE_VOLTAGE', 'voltage floor (model)'))
+        elif isoc is not None and abs(isoc - allowed) <= tol:
+            kind, constraint = 'SOC_RESERVE', 'SOC reserve budget'
+        elif (imax is not None and abs(imax - allowed) <= tol) or (
+                iv is not None and isoc is not None and allowed < min(iv, isoc) - tol):
+            kind, constraint = 'CURRENT', 'current ceiling'
+        else:
+            kind, constraint = 'UNKNOWN', 'SOP'
+        if basis != 'nominal' and kind != 'TEMPERATURE' and constraint != 'measured-voltage guard':
+            volts = watts / allowed if watts is not None and allowed > 0 else None
+            detail = (f'{watts:.1f} W = {allowed:.2f} A × {volts:.2f} V · {constraint} · {pct}'
+                      if volts is not None else f'{constraint} {allowed:.2f} A, terminal-voltage power basis · {pct}')
+            kind = 'POWER'
+        else:
+            detail = f'{constraint} {allowed:.2f} A · {pct}'
+        items.append((kind, detail))
+        minors.append(1.0 - requested < MINOR_REDUCTION)
+    charge = sop.get('charge') or {}
+    c_req, c_bind = num(charge.get('requested_fraction')), word(charge.get('binding'))
+    if c_req is not None and c_req < cut and c_bind in ('VOLTAGE_CEILING', 'MEASURED_VOLTAGE_GUARD', 'SOC_CEILING'):
+        c_max = num(charge.get('max_charge_A'))
+        items.append(('CHARGE', f"regen capped {propulsion_pct(c_req)} % (charge ≤ {c_max:.2f} A, "
+                                f"{c_bind.replace('_', ' ').lower()})" if c_max is not None else
+                                f'regen capped {propulsion_pct(c_req)} %'))
+        minors.append(1.0 - c_req < MINOR_REDUCTION)
+    if not items:
+        free = f'SOP {allowed:.2f} A available' if allowed is not None else 'SOP current not reported'
+        return out('NONE', free + ' · full propulsion')
+    if len(items) == 1:
+        return out(items[0][0], items[0][1], items, minor=minors[0])
+    return out('MULTIPLE', ' + '.join(LIMIT_SHORT[k] for k, _ in items), items, minor=all(minors))
+
+
+def minor_propulsion_chip(chip, snap):
+    """Display only: an SOP trim below MINOR_REDUCTION is not a warning (the banner then shows no warning); a real
+    SOP limit keeps its warning, with the percent written as on the tile and the SOP LIMIT panel."""
+    applied = (snap['propulsion'].get('applied_fraction') or {}).get('value')
+    if chip.get('text') != 'LIMITED BY SOP' or not bl._finite(applied):
+        return chip
+    if 1.0 - applied < MINOR_REDUCTION:
+        return bd.status_chip('good', 'PROPULSION', 'MINOR SOP TRIM',
+                              f'{propulsion_pct(applied)} % available (reduction below 1 %)')
+    return bd.status_chip('warning', 'PROPULSION', 'LIMITED BY SOP',
+                          f'{propulsion_pct(applied)} % available - battery SOP estimate below the demand')
 
 
 def _cfg_value(value, fmt, unit=''):
@@ -688,8 +919,9 @@ class LiveSource3(bd.LiveSource):
                     'torcs_battery_soc': ('vehicle_limit_battery_soc', 100.0),
                     'injected_temperature_C': ('sop_temperature_input_C', 1.0)}
 
-    def __init__(self, live, period_s=0.1, threaded=True, validation=None, soc_events=None):
+    def __init__(self, live, period_s=0.1, threaded=True, validation=None, soc_events=None, trends=None):
         self.soc_events = soc_events
+        self.trends = trends
         self._mode = (None, None)
         self._scaling = (None, None)
         super().__init__(live, period_s, threaded, validation)
@@ -700,13 +932,20 @@ class LiveSource3(bd.LiveSource):
         return [(r['received_qpc_s'], r[key] * scale if bl._finite(r.get(key)) else None)
                 for r in self.live.buf.telemetry if r['received_qpc_s'] >= start]
 
+    def _limit_series(self, window_s, end):
+        """[(host_s, (kind, applied fraction))] for the Page 1 shading; kind from propulsion_limit_kind."""
+        start = end - window_s
+        return [(r['received_qpc_s'], (propulsion_limit_kind(r), r.get('vehicle_limit_applied_fraction')))
+                for r in self.live.buf.telemetry if r['received_qpc_s'] >= start]
+
     def read3(self, series, window_s, want_validation=False):
         """(snapshot, histories, plot end, validation summary or None, context) under one lock."""
         with self.lock:
             snap = self.live.snapshot()
             end = bd.MainPageModel.plot_end(snap)
-            histories = {name: (self._extra(name, window_s, end) if name in self.EXTRA_SERIES
-                                else self.live.history(name, window_s, now=end)) for name in series}
+            histories = {name: (self._extra(name, window_s, end) if name in self.EXTRA_SERIES else
+                                self._limit_series(window_s, end) if name == 'propulsion_limit' else
+                                self.live.history(name, window_s, now=end)) for name in series}
             summary = self.validation.summary() if want_validation and self.validation is not None else None
             folder = snap['run'].get('folder')
             if self._mode[0] != (folder, snap['run'].get('device')):
@@ -717,6 +956,7 @@ class LiveSource3(bd.LiveSource):
             first = getattr(self.validation, 'first_host', None) if self.validation is not None else None
             ctx = {'mode': self._mode[1], 'config': self.live.config, 'scaling': self._scaling[1],
                    'soc_events': self.soc_events.summary() if self.soc_events is not None else None,
+                   'trends': self.trends.snapshot() if self.trends is not None else None,
                    'elapsed_s': (end - first) if first is not None and end is not None else None}
         return snap, histories, end, summary, ctx
 
@@ -796,16 +1036,40 @@ def autoscale(ax, values, floor=1e-3, pad_frac=0.12):
     ax.set_ylim(low - pad, high + pad)
 
 
-def legend_above(ax, handles=None, ncol=3, row=False):
+SOC_MIN_SPAN_PCT = 2.0      # Page 1 SOC axis spans at least this many %-points, so small changes are not magnified
+
+
+def soc_axis_limits(values, min_span=SOC_MIN_SPAN_PCT):
+    """Y limits (%) for a SOC trace: the data range padded 15 %, at least min_span wide, kept within 0-100."""
+    low, high = min(values), max(values)
+    span = max(high - low, min_span)
+    mid = (low + high) / 2
+    low, high = mid - 0.575 * span, mid + 0.575 * span
+    if low < 0:
+        low, high = 0.0, min(100.0, high - low)
+    if high > 100:
+        low, high = max(0.0, low - (high - 100.0)), 100.0
+    return low, high
+
+
+def legend_above(ax, handles=None, ncol=3, row=False, fontsize=8.5):
     """Legend above the axes so it never covers the data: on the title line (right-aligned), or with row=True
     in its own row between the title (set with pad=TITLE_PAD_ROW) and the axes, for narrow plots."""
     kw = {'handles': handles} if handles is not None else {}
     ax.legend(loc='lower left' if row else 'lower right', bbox_to_anchor=(0.0 if row else 1.0, 1.0), ncol=ncol,
-              fontsize=8.5, frameon=False, labelcolor=THEME['ink2'], borderaxespad=0.15, handlelength=1.6,
+              fontsize=fontsize, frameon=False, labelcolor=THEME['ink2'], borderaxespad=0.15, handlelength=1.6,
               columnspacing=1.0, **kw)
 
 
 TITLE_PAD_ROW = 20
+# Page 1 graph text (live demonstrations); Pages 2/3 keep the shared smaller defaults.
+P1_TICK_PT, P1_LEGEND_PT, P1_LABEL_PT, P1_TITLE_PT = 11, 10.5, 10.5, 12.5
+P1_TITLE_PAD_ROW = 21        # room for the 10.5 pt legend row under the 12.5 pt title
+# Page 1 graph margins and gaps in points (fixed, so resizing gives the extra height to the graphs, not to gaps):
+# top/row12 hold a title + legend row, row23 a title, bottom the time labels + axis label, col the right graph's
+# y labels, right the power graph's right-hand axis labels.
+P1_GAPS_PT = {'top': 42, 'row12': 46, 'row23': 30, 'bottom': 40, 'left': 44, 'right': 40, 'col': 64}
+P1_ROW_RATIOS = (1.0, 1.15, 0.95)
 
 
 class BasePage(bd.Page):
@@ -889,8 +1153,8 @@ class BasePage(bd.Page):
 
 class Page1Main(BasePage):
     title = '1  Main'
-    series = ('applied_fraction', 'requested_fraction', 'throttle', 'brake', 'pack_power_kW', 'motor_power_kW',
-              'cell_discharge_power_W', 'temperature_C', 'injected_temperature_C')
+    series = ('applied_fraction', 'requested_fraction', 'throttle', 'measured_soc', 'pack_power_kW', 'motor_power_kW',
+              'cell_discharge_power_W', 'temperature_C', 'injected_temperature_C', 'propulsion_limit')
 
     def __init__(self, parent, app):
         super().__init__(parent, app)
@@ -1003,17 +1267,33 @@ class Page1Main(BasePage):
                 self.cards[side]['currents'] = currents
         self.label(left, 'Sizes shown; direction by badge (display only).', 11.5, THEME['ink2'],
                    bg=THEME['page']).pack(fill='x', pady=(ui.px(6), 0), padx=ui.px(4))
+        # SOP limiting reason (fills the space under the cards; packed last so the cards keep priority).
+        panel = self.card(left, padx=12, pady=6, border=THEME['axis'])
+        panel.pack(side='bottom', fill='x')
+        head = tk.Frame(panel, bg=THEME['surface'])
+        head.pack(fill='x')
+        self.label(head, 'SOP LIMIT', 11, THEME['ink2'], True).pack(side='left')
+        self.limit_title = self.label(head, '', 13.5, bold=True)
+        self.limit_title.pack(side='left', padx=(ui.px(10), 0))
+        self.limit_detail = self.label(panel, '', 12)
+        self.limit_detail.pack(fill='x')
+        self.limit_temp = self.label(panel, '', 11, THEME['ink2'])
+        self.limit_temp.pack(fill='x')
 
     def _build_plots(self, parent):
         ui = self.ui
         self.figure_, self.canvas = self.figure(parent, 10.4, 5.9)
-        grid = self.figure_.add_gridspec(4, 1, height_ratios=[1.0, 1.15, 0.36, 0.42])
+        # Rows: propulsion, power (full width); battery SOC | cell temperature side by side (half width each).
+        grid = self.figure_.add_gridspec(3, 1, height_ratios=[1.0, 1.15, 0.95])
+        bottom = grid[2].subgridspec(1, 2, wspace=0.22)
         self.ax_prop = self.figure_.add_subplot(grid[0])
         self.ax_pow = self.figure_.add_subplot(grid[1], sharex=self.ax_prop)
-        self.ax_ped = self.figure_.add_subplot(grid[2], sharex=self.ax_prop)
-        self.ax_temp = self.figure_.add_subplot(grid[3], sharex=self.ax_prop)
-        for ax in (self.ax_prop, self.ax_pow, self.ax_ped, self.ax_temp):
+        # Own x axes (limits set in _redraw): fewer ticks at half width without changing the top graphs' ticks.
+        self.ax_soc = self.figure_.add_subplot(bottom[0])
+        self.ax_temp = self.figure_.add_subplot(bottom[1])
+        for ax in (self.ax_prop, self.ax_pow, self.ax_soc, self.ax_temp):
             style_axes(ax, ui)
+            ax.tick_params(labelsize=P1_TICK_PT)
         self.lines = {}
         ax = self.ax_prop
         self.lines['throttle_prop'], = ax.plot([], [], color=THEME['request'], linewidth=1.3, alpha=0.8,
@@ -1023,14 +1303,16 @@ class Page1Main(BasePage):
         self.lines['applied_fraction'], = ax.plot([], [], color=THEME['drive'], linewidth=2.8, label='available')
         from matplotlib.patches import Patch
         handles = [self.lines['applied_fraction'], self.lines['requested_fraction'], self.lines['throttle_prop'],
-                   Patch(facecolor=THEME['serious'], alpha=0.3, label='limited')]
-        legend_above(ax, handles, 4)
+                   Patch(facecolor=THEME['serious'], alpha=0.3, label='SOP limited (darker = larger cut)'),
+                   Patch(facecolor='none', edgecolor=THEME['critical'], hatch='///', label='limiter fault')]
+        legend_above(ax, handles, 5, row=True, fontsize=P1_LEGEND_PT)     # own row: no clash with the larger title
         ax.set_ylim(-3, 105)
+        ax.set_yticks([0, 50, 100])                       # keep a mid reference on the shorter axis
         ax.tick_params(labelbottom=False)
         ax2 = self.ax_pow
         self.pow_right = ax2.twinx()
         r = self.pow_right
-        r.tick_params(colors=THEME['ink2'], labelsize=8)
+        r.tick_params(colors=THEME['ink2'], labelsize=P1_TICK_PT)
         for name, spine in r.spines.items():
             spine.set_color(THEME['axis'])
             spine.set_visible(name == 'right')
@@ -1039,22 +1321,48 @@ class Page1Main(BasePage):
         self.lines['cell_discharge_power_W'], = r.plot([], [], color=THEME['cell'], linewidth=1.8, linestyle='--',
                                                        label='cell W (right)')
         legend_above(ax2, [self.lines['pack_power_kW'], self.lines['cell_discharge_power_W'],
-                           Patch(facecolor=THEME['regen_band'], alpha=0.3, label='REGEN')], 3)
+                           Patch(facecolor=THEME['regen_band'], alpha=0.3, label='REGEN')], 3, row=True,
+                     fontsize=P1_LEGEND_PT)
         ax2.tick_params(labelbottom=False)
-        ax3 = self.ax_ped
-        ax3.set_ylim(-1.05, 1.05)
-        ax3.set_yticks([0.5, -0.5])
-        ax3.set_yticklabels(['accel', 'brake'])
-        ax3.axhline(0, color=THEME['axis'], linewidth=0.8)
-        ax3.tick_params(labelbottom=False)
+        ax3 = self.ax_soc                                  # the cell Coulomb-counted SOC (Unified SOC when enabled)
+        self.lines['measured_soc'], = ax3.plot([], [], color=THEME['cell'], linewidth=2.0)
+        self.soc_text = ax3.text(0.5, 0.5, '', transform=ax3.transAxes, ha='center', va='center',
+                                 color=THEME['ink2'], fontsize=P1_LABEL_PT, linespacing=1.3)
         ax4 = self.ax_temp
         self.lines['temperature_C'], = ax4.plot([], [], color=THEME['warning'], linewidth=1.8)
         self.temp_text = ax4.text(0.5, 0.5, '', transform=ax4.transAxes, ha='center', va='center',
-                                  color=THEME['ink2'], fontsize=9)
-        ax4.set_xlabel('seconds before the latest data', color=THEME['ink2'], fontsize=8.5)
-        self.bands, self.limited, self.pedal_fills = None, None, []
-        self.figure_.subplots_adjust(left=0.065, right=0.93, top=0.94, bottom=0.08, hspace=0.42)
+                                  color=THEME['ink2'], fontsize=P1_LABEL_PT, linespacing=1.3)
+        from matplotlib.ticker import MaxNLocator
+        for half in (ax3, ax4):                            # whole-run trends: minutes since the run start
+            half.xaxis.set_major_locator(MaxNLocator(5, steps=[1, 2, 2.5, 5, 10]))
+            half.set_xlabel('minutes since run start', color=THEME['ink2'], fontsize=P1_LABEL_PT)
+        self.bands, self.limited, self.trend_artists = None, None, []
+        self._layout()
+        self.canvas.mpl_connect('resize_event', self._layout)   # keep the gaps fixed when the window resizes
         self.canvas.get_tk_widget().pack(fill='both', expand=True, padx=ui.px(6), pady=ui.px(6))
+
+    def _layout(self, event=None):
+        """Place the four graphs with the fixed point gaps of P1_GAPS_PT; the rows share the rest of the height."""
+        fig = self.figure_
+        width, height = fig.get_size_inches() * fig.dpi
+        g = {k: v * fig.dpi / 72.0 for k, v in P1_GAPS_PT.items()}
+        usable = height - g['top'] - g['row12'] - g['row23'] - g['bottom']
+        plot_w = width - g['left'] - g['right']
+        if usable <= 30 or plot_w <= 2 * g['col']:
+            return                                           # window too small: keep the last layout
+        h1, h2, h3 = (r * usable / sum(P1_ROW_RATIOS) for r in P1_ROW_RATIOS)
+        y3 = g['bottom']
+        y2 = y3 + h3 + g['row23']
+        y1 = y2 + h2 + g['row12']
+        half = (plot_w - g['col']) / 2.0
+
+        def box(x, y, w, h):
+            return [x / width, y / height, w / width, h / height]
+        self.ax_prop.set_position(box(g['left'], y1, plot_w, h1))
+        for ax in (self.ax_pow, self.pow_right):
+            ax.set_position(box(g['left'], y2, plot_w, h2))
+        self.ax_soc.set_position(box(g['left'], y3, half, h3))
+        self.ax_temp.set_position(box(g['left'] + half + g['col'], y3, half, h3))
 
     # ---- refresh
     def refresh(self, snap, histories, end, redraw_plots, validation=None, ctx=None):
@@ -1099,11 +1407,15 @@ class Page1Main(BasePage):
                              font=self.ui.font(40 if d['state'] != 'na' else 24, True))
         w['sub'].configure(text=d['sub'], fg=ink if d['state'] == 'live' else THEME['ink2'])
         self._refresh_cards(view['cards'])
+        lim = view['limit']
+        self.limit_title.configure(text=lim['title'], fg=THEME['dim'] if lim['stale'] else THEME[lim['role']])
+        self.limit_detail.configure(text=lim['detail'][:72], fg=THEME['ink2'] if lim['stale'] else THEME['ink'])
+        self.limit_temp.configure(text=lim['temperature'][:80])
         self.scaling_label.configure(text='↓  ' + view['scaling']['text'])
         for widget, c in zip(self.chips, view['chips']):
             self.chip(widget, c)
         if redraw_plots:
-            self._redraw(snap, histories, end)
+            self._redraw(snap, histories, end, ctx)
         return view
 
     def _refresh_cards(self, cards):
@@ -1127,7 +1439,7 @@ class Page1Main(BasePage):
             if 'currents' in w:
                 w['currents'].configure(text=c.get('currents', ''))
 
-    def _redraw(self, snap, histories, end):
+    def _redraw(self, snap, histories, end, ctx=None):
         status = snap['health']['status']
         window = self.app.window_s
         alpha = 1.0 if status == 'LIVE' else 0.5
@@ -1136,15 +1448,25 @@ class Page1Main(BasePage):
         set_line(self.lines['applied_fraction'], histories.get('applied_fraction', []), end, 100.0, alpha)
         set_line(self.lines['requested_fraction'], histories.get('requested_fraction', []), end, 100.0, alpha)
         set_line(self.lines['throttle_prop'], histories.get('throttle', []), end, 100.0, alpha * 0.8)
-        if self.limited is not None:
-            self.limited.remove()
-        applied = [(h - end, v) for h, v in histories.get('applied_fraction', []) if v is not None]
-        cut = bl.ANALYSIS_SETTINGS['limited_fraction']
-        self.limited = self.ax_prop.fill_between([p[0] for p in applied], 0, 1, where=[p[1] < cut for p in applied],
-                                                 transform=self.ax_prop.get_xaxis_transform(), color=THEME['serious'],
-                                                 alpha=0.22, linewidth=0, step='post')
-        self.ax_prop.set_title('Available propulsion [%]' + suffix, color=ink, fontsize=11, loc='left',
-                               fontweight='bold')
+        for band in self.limited or []:
+            band.remove()
+        self.limited = []
+        # Shading only for genuine SOP derating (darker = larger reduction) and, hatched, for a limiter fault;
+        # start-up / SOP-not-valid rows stay unshaded although propulsion is 0 there (display only).
+        rows = [(h - end, kind, v) for h, (kind, v) in histories.get('propulsion_limit', [])]
+        xs, trans = [p[0] for p in rows], self.ax_prop.get_xaxis_transform()
+        for low, high, shade in LIMIT_SHADE_LEVELS:
+            where = [k == 'SOP' and bl._finite(v) and low <= 1.0 - v < high for _x, k, v in rows]
+            if any(where):
+                self.limited.append(self.ax_prop.fill_between(xs, 0, 1, where=where, color=THEME['serious'],
+                                                              transform=trans, alpha=shade, linewidth=0, step='post'))
+        where = [k == 'FAULT' for _x, k, _v in rows]
+        if any(where):
+            self.limited.append(self.ax_prop.fill_between(xs, 0, 1, where=where, facecolor='none',
+                                                          edgecolor=THEME['critical'], hatch='///', alpha=0.6,
+                                                          transform=trans, linewidth=0, step='post'))
+        self.ax_prop.set_title('Available propulsion [%]' + suffix, color=ink, fontsize=P1_TITLE_PT, loc='left',
+                               fontweight='bold', pad=P1_TITLE_PAD_ROW)
         pack = set_line(self.lines['pack_power_kW'], histories.get('pack_power_kW', []), end, 1.0, alpha)
         cell = set_line(self.lines['cell_discharge_power_W'], histories.get('cell_discharge_power_W', []), end, 1.0,
                         alpha)
@@ -1158,38 +1480,105 @@ class Page1Main(BasePage):
                                               where=[p[1] < -bl.DRIVE_POWER_W / 1000.0 for p in motor],
                                               transform=self.ax_pow.get_xaxis_transform(), color=THEME['regen_band'],
                                               alpha=0.2, linewidth=0, step='post')
-        self.ax_pow.set_title('Power: pack and cell  (+ = discharging)' + suffix, color=ink, fontsize=11,
-                              loc='left', fontweight='bold')
-        for f in self.pedal_fills:
-            f.remove()
-        thr = thin([(h - end, v) for h, v in histories.get('throttle', []) if v is not None], 500)
-        brk = thin([(h - end, -v) for h, v in histories.get('brake', []) if v is not None], 500)
-        self.pedal_fills = [
-            self.ax_ped.fill_between([p[0] for p in thr], 0, [p[1] for p in thr], color=THEME['drive'], alpha=0.75 * alpha,
-                                     linewidth=0, step='post'),
-            self.ax_ped.fill_between([p[0] for p in brk], 0, [p[1] for p in brk], color=THEME['serious'],
-                                     alpha=0.85 * alpha, linewidth=0, step='post')]
-        temps = set_line(self.lines['temperature_C'], histories.get('temperature_C', []), end, 1.0, alpha, gaps=True)
-        injected = not temps and any(v is not None for _h, v in histories.get('injected_temperature_C', []))
-        if injected:                     # no measured temperature: show the labelled mock input instead
-            temps = set_line(self.lines['temperature_C'], histories.get('injected_temperature_C', []), end, 1.0, alpha,
-                             gaps=True)
-        if temps:
-            from matplotlib.ticker import MaxNLocator
+        self.ax_pow.set_title('Power: pack and cell  (+ = discharging)' + suffix, color=ink, fontsize=P1_TITLE_PT,
+                              loc='left', fontweight='bold', pad=P1_TITLE_PAD_ROW)
+        self._redraw_trends(snap, histories, end, (ctx or {}).get('trends'), alpha, suffix, ink, window)
+        self.ax_prop.set_xlim(-window, 0)
+        self.canvas.draw_idle()
+
+    def _redraw_trends(self, snap, histories, end, trends, alpha, suffix, ink, window):
+        """Bottom row: whole-run SOC and temperature (minutes since the run start), with the start SOC, the current
+        value, the first SOP limit and a band marking the window the top graphs show."""
+        from matplotlib.ticker import MaxNLocator
+        for artist in self.trend_artists:
+            artist.remove()
+        self.trend_artists = []
+        tr = trends or {}
+        if trends is None:          # no trend collector (e.g. a bare source): fall back to the plotted window
+            tr = {'start': end - window if end is not None else None, 'from_running': False,
+                  'soc': [(h, 100.0 * v) for h, v in histories.get('measured_soc', []) if v is not None],
+                  'temp': [(h, v) for h, v in histories.get('temperature_C', []) if v is not None],
+                  'injected': [(h, v) for h, v in histories.get('injected_temperature_C', []) if v is not None],
+                  'sop_onset': None}
+        start = tr.get('start')
+        soc, temp = tr.get('soc') or [], tr.get('temp') or []
+        injected = not temp and bool(tr.get('injected'))
+        if injected:                     # no measured temperature: the labelled mock input instead
+            temp = tr['injected']
+        if start is None or end is None:
+            now_min = 0.0
+        else:
+            now_min = max(0.0, (end - start) / 60.0)
+        span = max(now_min, 2.0)                             # start with a 2 min axis, then zoom out
+        xlabel = 'minutes since run start' if tr.get('from_running') else 'minutes since the first data read'
+        cell_ink, mark = THEME['cell'], THEME['serious']
+
+        def to_xy(series):
+            pts = thin([((h - start) / 60.0, v) for h, v in series if end is None or h <= end + 1.0], 700)
+            return [p[0] for p in pts], [p[1] for p in pts]
+
+        for ax, line, series in ((self.ax_soc, self.lines['measured_soc'], soc),
+                                 (self.ax_temp, self.lines['temperature_C'], temp)):
+            xs, ys = to_xy(series) if start is not None else ([], [])
+            line.set_data(xs, ys)
+            line.set_alpha(alpha)
+            ax.set_xlim(0, span * 1.06)                      # small right margin; the value label may extend past it
+            ax.set_xlabel(xlabel, color=THEME['ink2'], fontsize=P1_LABEL_PT)
+            if start is not None and end is not None:          # the 120 s the top graphs show
+                band = ax.axvspan(max(0.0, (end - window - start) / 60.0), now_min, color=THEME['axis'], alpha=0.16,
+                                  linewidth=0)
+                self.trend_artists.append(band)
+
+        # SOC: start line, current value, first SOP limit.
+        init = (snap['soc'].get('initial_soc') or {}).get('value')
+        init = 100.0 * init if bl._finite(init) else None
+        if soc and start is not None:
+            xs, ys = to_xy(soc)
+            values = ys + ([init] if init is not None else [])
+            self.ax_soc.yaxis.set_major_locator(MaxNLocator(3))
+            self.ax_soc.set_ylim(*soc_axis_limits(values))
+            self.soc_text.set_text('')
+            if init is not None:
+                self.trend_artists.append(self.ax_soc.axhline(init, color=THEME['ink2'], linewidth=1.0, linestyle='--'))
+                self.trend_artists.append(self.ax_soc.annotate(f'start {init:.1f} %', (0.0, init), xytext=(4, -3),
+                                                               textcoords='offset points', color=THEME['ink2'],
+                                                               fontsize=P1_LABEL_PT - 1, va='top', ha='left'))
+            dot, = self.ax_soc.plot([xs[-1]], [ys[-1]], 'o', color=cell_ink, markersize=6, alpha=alpha)
+            self.trend_artists.append(dot)
+            self.trend_artists.append(self.ax_soc.annotate(f'{ys[-1]:.1f} %', (xs[-1], ys[-1]), xytext=(6, 0),
+                                                           textcoords='offset points', ha='left', va='center',
+                                                           color=THEME['ink'], fontsize=P1_LABEL_PT, fontweight='bold'))
+            onset = tr.get('sop_onset')
+            if onset and onset[0] is not None:
+                ox = (onset[0] - start) / 60.0
+                self.trend_artists.append(self.ax_soc.axvline(ox, color=mark, linewidth=1.4, linestyle=':'))
+                label = 'SOP limit' + (f' · {onset[1]:.1f} %' if onset[1] is not None else '')
+                right = ox > 0.6 * span
+                self.trend_artists.append(self.ax_soc.text(ox + (-0.01 if right else 0.01) * span, 0.06, label,
+                                                           transform=self.ax_soc.get_xaxis_transform(), color=mark,
+                                                           fontsize=P1_LABEL_PT - 0.5, fontweight='bold', va='bottom',
+                                                           ha='right' if right else 'left'))
+        else:
+            self.ax_soc.set_ylim(0, 1)
+            self.ax_soc.set_yticks([])
+            self.soc_text.set_text(bl.NOT_AVAILABLE + '\nno Coulomb-counted cell SOC in this run\n'
+                                   '(needs --propulsion-feedback)')
+        self.ax_soc.set_title('Battery SOC [%] · cell CC' + suffix, color=ink, fontsize=P1_TITLE_PT, loc='left',
+                              fontweight='bold')
+
+        if temp and start is not None:
             self.ax_temp.yaxis.set_major_locator(MaxNLocator(3))
-            autoscale(self.ax_temp, temps, floor=0.5)
+            autoscale(self.ax_temp, [v for _h, v in temp], floor=0.5)
             self.temp_text.set_text('')
-            title = ('Cell temperature [°C]  INJECTED (MOCK), not measured' if injected else
-                     'Cell temperature [°C]  (ESP32 RTD, cell surface)')
+            # Half width: short titles. The injected value stays labelled as MOCK, never as a measurement.
+            title = 'Cell temp [°C] · INJECTED (MOCK)' if injected else 'Cell temperature [°C] · ESP32 RTD'
         else:
             self.ax_temp.set_ylim(0, 1)
             self.ax_temp.set_yticks([])                     # no axis values without a reading
-            self.temp_text.set_text(bl.NOT_AVAILABLE + '  —  no valid temperature sensor data in this window '
+            self.temp_text.set_text(bl.NOT_AVAILABLE + '\nno valid temperature sensor data in this run\n'
                                     '(RTD disabled, faulted or out of range)')
             title = 'Cell temperature [°C]'
-        self.ax_temp.set_title(title + suffix, color=ink, fontsize=10, loc='left', fontweight='bold')
-        self.ax_prop.set_xlim(-window, 0)
-        self.canvas.draw_idle()
+        self.ax_temp.set_title(title + suffix, color=ink, fontsize=P1_TITLE_PT, loc='left', fontweight='bold')
 
 
 class Page2Modeling(BasePage):
@@ -2007,10 +2396,12 @@ def build_source(args, threaded=True):
             else bl.BenchLive(root=args.root or bl.DEFAULT_ROOT, backfill_bytes=backfill))
     validation = bv.ValidationAccumulator(config_fn=lambda: live.config)
     events = SocEventCounter()
+    trends = RunTrends()
     live.add_listener(validation)             # one reader feeds every page and window
     live.add_listener(events)
+    live.add_listener(trends)
     return LiveSource3(live, period_s=min(0.1, args.refresh_ms / 1000.0), threaded=threaded, validation=validation,
-                       soc_events=events)
+                       soc_events=events, trends=trends)
 
 
 def run(args):
