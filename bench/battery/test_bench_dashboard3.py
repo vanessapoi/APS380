@@ -206,13 +206,12 @@ class SopLimitPanelTests(unittest.TestCase):
         v = self.view(requested=0.7, allowed=4.0, iv=4.0, cand=cand(1.4))
         self.assertEqual(v['kind'], 'TEMPERATURE')
         self.assertIn('R(T) ×1.40', v['detail'])
-        self.assertIn('MOCK literature candidate', v['temperature'])
-        self.assertIn('injected, not measured', v['temperature'])
+        self.assertIn('Temperature SOP (MOCK injected): 10.0 °C', v['temperature'])
         warm = self.view(requested=0.9, allowed=5.8, iv=5.8, cand=cand(0.9, t=35.0))
         self.assertEqual(warm['kind'], 'DISCHARGE_VOLTAGE')             # warm cell: R(T) lower, not a derating
         self.assertEqual(self.view(cand=cand(1.4))['kind'], 'NONE')     # model active but nothing reduced
-        out = self.view(valid=False, reason='TEMPERATURE_OUTSIDE_LITERATURE_RANGE: ...',
-                        cand=cand(None, 'TEMPERATURE_OUTSIDE_LITERATURE_RANGE', 50.0))
+        out = self.view(valid=False, reason='TEMPERATURE_OUTSIDE_OPERATING_RANGE: ...',
+                        cand=cand(None, 'TEMPERATURE_OUTSIDE_OPERATING_RANGE', 65.0))
         self.assertEqual(out['kind'], 'TEMPERATURE')
         missing = self.view(valid=False, reason='TEMPERATURE_NAN: ...', cand=cand(None, 'TEMPERATURE_NAN'))
         self.assertEqual(missing['kind'], 'UNAVAILABLE')                # a missing reading is not a derating
@@ -289,7 +288,7 @@ class SopLimitPanelTests(unittest.TestCase):
         self.assertEqual(kind(row(state='FAULT_INVALID', applied=0.0, requested=None)), 'FAULT')
         self.assertIsNone(kind(row(state='FAULT_STALE', applied=1.0)))
         self.assertEqual(kind(row(applied=0.0, requested=0.0, valid=False,
-                                  sop_temperature_status='TEMPERATURE_OUTSIDE_LITERATURE_RANGE')), 'SOP')
+                                  sop_temperature_status='TEMPERATURE_OUTSIDE_OPERATING_RANGE')), 'SOP')
 
     def test_shade_levels_cover_every_reduction(self):
         levels = d3.LIMIT_SHADE_LEVELS

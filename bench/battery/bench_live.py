@@ -160,7 +160,15 @@ TELEMETRY_FIELDS = ('received_qpc_s', 'time_s', 'speed_mps', 'longitudinal_mps',
                     'sop_r_effective_ohm', 'sop_temperature_range_C', 'sop_binding',
                     # measured-voltage guard, SOP current basis and charge-side SOP (6A/10A or mock options)
                     'sop_measured_guard_A', 'sop_current_basis', 'charge_sop_max_charge_A', 'charge_sop_binding',
-                    'vehicle_charge_requested_fraction', 'vehicle_charge_applied_fraction')
+                    'vehicle_charge_requested_fraction', 'vehicle_charge_applied_fraction',
+                    # temperature SOP source / mode, and the logged-only shadow evaluation (--temperature-sop-shadow)
+                    'sop_temperature_source', 'sop_temperature_mode', 'sop_temperature_shadow_status',
+                    'sop_temperature_shadow_input_C', 'sop_temperature_shadow_k',
+                    'sop_temperature_shadow_r_effective_ohm', 'sop_temperature_shadow_max_discharge_A',
+                    'sop_temperature_shadow_vehicle_fraction', 'sop_temperature_shadow_source',
+                    # cold / hot current derating of the temperature SOP
+                    'sop_temperature_derate', 'sop_temperature_cap_A', 'sop_temperature_k_held',
+                    'sop_temperature_operating_range_C')
 
 
 class EnergyTotals:
@@ -659,6 +667,7 @@ class BenchLive:
                'ocv_candidate_V': t('sop_ocv_candidate_V', 'V', 'estimate', note='model OCV, not a measurement'),
                'model_valid': t('sop_model_valid', '', 'estimate'), 'reason': t('sop_reason', '', 'estimate'),
                'temperature_candidate': self._temperature_candidate(tel, t),
+               'temperature_shadow': self._temperature_shadow(tel, t),
                # Present only when the run uses them (6A/10A or the mock options); unavailable otherwise.
                'measured_guard_A': t('sop_measured_guard_A', 'A', 'estimate',
                                      note='measured-voltage guard: discharge current reaching V_min + margin'),
@@ -751,14 +760,38 @@ class BenchLive:
         if not tel or tel.get('sop_temperature_model') != 'literature_candidate':
             return None
         note = 'LITERATURE-BASED CANDIDATE, NOT VALIDATED ON EVE INR18650/35V'
+        source = tel.get('sop_temperature_source') or ''
+        measured = 'RTD' in source
         return {'label': tel.get('sop_temperature_label'), 'range_C': tel.get('sop_temperature_range_C'),
-                'input_C': t('sop_temperature_input_C', 'C', 'mock', note='injected mock temperature, not a measurement'),
+                'source': source, 'measured': measured,
+                'operating_range_C': tel.get('sop_temperature_operating_range_C'),
+                'derate': t('sop_temperature_derate', '', 'estimate', note='assumed cold/hot current derating'),
+                'cap_A': t('sop_temperature_cap_A', 'A', 'estimate', note='maximum discharge x derating'),
+                'k_held': t('sop_temperature_k_held', '', 'computed',
+                            note='outside the 5-40 C literature data: k held at the nearest table value'),
+                'input_C': (t('sop_temperature_input_C', 'C', 'measured', note='ESP32 RTD reading used by the SOP')
+                            if measured else
+                            t('sop_temperature_input_C', 'C', 'mock', note='injected mock temperature, not a measurement')),
                 'status': t('sop_temperature_status', '', 'computed'),
                 'k': t('sop_temperature_k', '', 'estimate', note=note),
                 'r_cell_ohm': t('sop_r_cell_ohm', 'ohm', 'estimate', note='assumed 25 C cell share x k(T)'),
                 'r_fixed_ohm': t('sop_r_fixed_ohm', 'ohm', 'estimate', note='temperature independent: wiring, shunt, contacts'),
                 'r_effective_ohm': t('sop_r_effective_ohm', 'ohm', 'estimate', note=note),
                 'binding': t('sop_binding', '', 'computed')}
+
+    @staticmethod
+    def _temperature_shadow(tel, t):
+        """Logged-only temperature SOP evaluation (--temperature-sop-shadow), or None when the run does not use it."""
+        if not tel or tel.get('sop_temperature_mode') != 'shadow':
+            return None
+        note = 'shadow only: not applied to propulsion; LITERATURE-BASED CANDIDATE, NOT VALIDATED ON EVE INR18650/35V'
+        return {'source': tel.get('sop_temperature_shadow_source'),
+                'status': t('sop_temperature_shadow_status', '', 'computed'),
+                'input_C': t('sop_temperature_shadow_input_C', 'C', 'measured', note='temperature the shadow used'),
+                'k': t('sop_temperature_shadow_k', '', 'estimate', note=note),
+                'r_effective_ohm': t('sop_temperature_shadow_r_effective_ohm', 'ohm', 'estimate', note=note),
+                'max_discharge_A': t('sop_temperature_shadow_max_discharge_A', 'A', 'estimate', note=note),
+                'vehicle_fraction': t('sop_temperature_shadow_vehicle_fraction', 'fraction', 'estimate', note=note)}
 
     def readback_pairs(self, start=None):
         """BK8500 readbacks in the buffers paired with ESP32 CH1 (eload_readback.pair_readbacks rules)."""

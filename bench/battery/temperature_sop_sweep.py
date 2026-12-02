@@ -155,9 +155,9 @@ def run(args):
         if abs(cell_ohm - args.central_cell_ohm) < 1e-12:
             central = model
             curves = {t: [point(pol, obs, sample, round(0.11 + i * 0.005, 4), t) for i in range(160)] for t in TEMPS}
-    # Outside the literature range and without a temperature: never a substitute value.
+    # Outside the operating range (datasheet discharge -20..60 C): never a substitute value.
     pol, obs, sample, model, params = make_policy(cell, profile, args.central_cell_ohm, None)
-    checks = {f'{t:g} C': point(pol, obs, sample, 0.5, t)['reason'] for t in (4.9, 40.1)}
+    checks = {f'{t:g} C': point(pol, obs, sample, 0.5, t)['reason'] for t in (-20.1, 60.1)}
     with (out / 'sweep_points.csv').open('w', newline='', encoding='utf-8') as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
         writer.writeheader()

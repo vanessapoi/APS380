@@ -321,7 +321,7 @@ class Page1Model:
         tiles['temperature'] = dict(temp, title='CELL TEMPERATURE',
                                     sub=short_state(temp) if temp['state'] != 'na' else 'no sensor in this run')
         cand = snap['sop'].get('temperature_candidate')
-        if temp['state'] == 'na' and cand:
+        if temp['state'] == 'na' and cand and not cand.get('measured'):
             injected = bd.value_view(cand['input_C'], '.1f', 1.0, '°C', status)
             tiles['temperature'] = dict(injected, title='CELL TEMP · INJECTED (MOCK)',
                                         sub=(short_state(injected) or 'simulation input, not measured')
@@ -444,7 +444,7 @@ LIMIT_ROLE = {'NONE': 'good', 'DISCHARGE_VOLTAGE': 'warning', 'CURRENT': 'warnin
 MINOR_REDUCTION = 0.01
 # Page 1 propulsion graph: shading opacity by reduction (1 - applied fraction), display only.
 LIMIT_SHADE_LEVELS = ((0.0, 0.01, 0.05), (0.01, 0.05, 0.12), (0.05, 0.20, 0.22), (0.20, 1.01, 0.34))
-TEMPERATURE_SOP_ZERO = 'TEMPERATURE_OUTSIDE_LITERATURE_RANGE'
+TEMPERATURE_SOP_ZERO = 'TEMPERATURE_OUTSIDE_OPERATING_RANGE'
 
 
 def propulsion_limit_kind(row, cut=None):
@@ -508,9 +508,14 @@ def sop_limit_view(snap, params=None, cut=None):
     k = num((cand or {}).get('k'))
     if cand:
         t_in = num(cand.get('input_C'))
-        temp_line = ('Temperature SOP: MOCK literature candidate · input ' +
-                     (f'{t_in:.1f} °C (injected, not measured)' if t_in is not None else (temp_status or 'no input')) +
-                     (f' · R×{k:.2f}' if k is not None else ''))
+        derate = num(cand.get('derate'))
+        temp_line = ('Temperature SOP' + (' (RTD): ' if cand.get('measured') else ' (MOCK injected): ') +
+                     (f'{t_in:.1f} °C' if t_in is not None else (temp_status or 'no input')) +
+                     (f' · R×{k:.2f}' if k is not None else '') +
+                     (' (held)' if (cand.get('k_held') or {}).get('value') is True else '') +
+                     (f' · current ×{derate:.2f}' if derate is not None else ''))
+    elif sop.get('temperature_shadow'):
+        temp_line = shadow_line(sop['temperature_shadow'])
     else:
         rtd = num(cell.get('temperature_C'))
         temp_line = (f'Temperature {rtd:.1f} °C (RTD, uncalibrated): monitoring only, not used by the SOP'
@@ -531,8 +536,9 @@ def sop_limit_view(snap, params=None, cut=None):
         return out('UNAVAILABLE', f'propulsion limiter {state}{hint}')
     reason = word(sop.get('reason')) or ''
     if (sop.get('model_valid') or {}).get('value') is False:
-        if cand and temp_status == 'TEMPERATURE_OUTSIDE_LITERATURE_RANGE':
-            return out('TEMPERATURE', 'temperature outside the model range: SOP 0 (MOCK candidate)')
+        if cand and temp_status == TEMPERATURE_SOP_ZERO:
+            return out('TEMPERATURE', f"temperature outside {cand.get('operating_range_C') or 'the operating range'}"
+                                      ' °C: no discharge (SOP 0)')
         return out('UNAVAILABLE', reason[:90] or 'SOP model invalid')
 
     items, minors = [], []
@@ -549,6 +555,11 @@ def sop_limit_view(snap, params=None, cut=None):
         pct = f'{propulsion_pct(requested)} % propulsion'
         if reason == 'MEASURED_VOLTAGE_GUARD' or (guard is not None and abs(guard - allowed) <= tol):
             kind, constraint = 'DISCHARGE_VOLTAGE', 'measured-voltage guard'
+        elif cand and reason == 'TEMPERATURE_DERATING':
+            t_in, derate = num(cand.get('input_C')), num(cand.get('derate'))
+            side = 'cold' if t_in is not None and t_in < 25.0 else 'hot'
+            kind, constraint = 'TEMPERATURE', (f'{side} derating ×{derate:.2f} at {t_in:.1f} °C'
+                                               if None not in (t_in, derate) else 'temperature derating')
         elif iv is not None and abs(iv - allowed) <= tol:
             temp_cut = bool(cand) and temp_status == 'VALID' and k is not None and k > 1.0 + 1e-9
             kind, constraint = (('TEMPERATURE', f'R(T) ×{k:.2f} voltage floor') if temp_cut else
@@ -746,12 +757,27 @@ class Page2Model:
         return rows
 
 
+def shadow_line(shadow):
+    """Page 1 line for the logged-only temperature SOP (--temperature-sop-shadow): never a limiting reason."""
+    def num(key):
+        v = (shadow.get(key) or {}).get('value')
+        return v if bl._finite(v) else None
+    t, k, amps, frac = num('input_C'), num('k'), num('max_discharge_A'), num('vehicle_fraction')
+    status = (shadow.get('status') or {}).get('value') or bl.NOT_AVAILABLE
+    if status != 'VALID' or None in (t, k, amps):
+        return f'Temperature SOP SHADOW (not applied): {status}'
+    pct = f' · {propulsion_pct(frac)} %' if frac is not None else ''
+    return f'T-SOP SHADOW (not applied): {t:.1f} °C · R×{k:.2f} · would allow {amps:.2f} A{pct}'
+
+
 def candidate_line(cand):
     """One line for the literature-based temperature SOP candidate (labelled; injected temperature)."""
     t, k, r = cand['input_C'].get('value'), cand['k'].get('value'), cand['r_effective_ohm'].get('value')
     status = cand['status'].get('value') or bl.NOT_AVAILABLE
-    head = (f'T {t:.1f} °C INJECTED (MOCK) · k {k:.3f} · R {r * 1000:.1f} mΩ' if all(bl._finite(x) for x in (t, k, r))
-            else f'T SOP NOT EVALUATED: {status}')
+    src = 'RTD (measured)' if cand.get('measured') else 'INJECTED (MOCK)'
+    d = (cand.get('derate') or {}).get('value')
+    head = (f'T {t:.1f} °C {src} · k {k:.3f} · R {r * 1000:.1f} mΩ' + (f' · I×{d:.2f}' if bl._finite(d) else '')
+            if all(bl._finite(x) for x in (t, k, r)) else f'T SOP NOT EVALUATED: {status}')
     return f"{head} · supported {cand.get('range_C') or '?'} °C · LITERATURE-BASED CANDIDATE — NOT VALIDATED ON EVE"
 
 

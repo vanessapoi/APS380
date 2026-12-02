@@ -643,8 +643,12 @@ def bench_config(args, feedback_info=None):
         # Optional BK8500 measured-current readback (eload_readback.py); analysis only, not a safety input.
         'eload_readback': eload_readback_config(args),
         **({'temperature_sop_candidate': getattr(args, 'temperature_candidate_info', None),
-            'mock_temperature_C': args.mock_temperature_C}
+            'mock_temperature_C': args.mock_temperature_C,
+            'confirm_temperature_sop_unvalidated': bool(getattr(args, 'confirm_temperature_sop_unvalidated', False))}
            if getattr(args, 'temperature_sop_candidate', False) else {}),
+        # Shadow: candidate evaluated from the measured (hardware: ESP32 RTD) temperature, logged only.
+        **({'temperature_sop_shadow': getattr(args, 'temperature_candidate_info', None)}
+           if getattr(args, 'temperature_sop_shadow', False) else {}),
     }
 
 
@@ -931,8 +935,19 @@ def parse_args(argv=None):
                     help='Shortest measured rest (s) for an "approximate" OCV CHECK (default 60)')
     ap.add_argument('--sop-config', type=Path, help='Rint SOP parameters (default bench/battery/rint_sop_bench.json)')
     ap.add_argument('--temperature-sop-candidate', action='store_true',
-                    help='MOCK ONLY: literature-based candidate temperature-dependent cell resistance in the SOP '
-                         '(temperature_sop.py; NOT VALIDATED ON EVE INR18650/35V). Needs --mock-temperature-C')
+                    help='Temperature-dependent SOP in control: literature-based candidate R(T) plus an assumed '
+                         'cold/hot current derating (temperature_sop.py; NOT VALIDATED ON EVE INR18650/35V). '
+                         'Mock: needs --mock-temperature-C. Hardware: uses the ESP32 RTD temperature and needs '
+                         '--confirm-temperature-sop-unvalidated')
+    ap.add_argument('--confirm-temperature-sop-unvalidated', action='store_true',
+                    help='Hardware with --temperature-sop-candidate: confirm that an unvalidated temperature model '
+                         'may lower (cold/hot) or raise (warm, up to the existing current ceiling) the propulsion '
+                         'limit. The bench current and voltage limits are unchanged')
+    ap.add_argument('--temperature-sop-shadow', action='store_true',
+                    help='Evaluate the literature-based candidate temperature SOP from the measured cell temperature '
+                         '(hardware: ESP32 RTD temp_C; mock: the injected temperature) and LOG it only '
+                         '(sop_temperature_shadow_* telemetry). The existing SOP keeps control; propulsion is never '
+                         'changed by it. Needs --propulsion-feedback')
     ap.add_argument('--candidate-cell-resistance-ohm', type=float,
                     help='With --temperature-sop-candidate: assumed 25 C cell share of R0 (default from '
                          'temperature_sop_candidate.json); an assumption, not a measurement')
@@ -1038,14 +1053,23 @@ def parse_args(argv=None):
     if args.unified_soc and not (args.propulsion_feedback and args.power_ratio is not None):
         ap.error('--unified-soc needs --propulsion-feedback and --power-ratio')
     if args.temperature_sop_candidate:
-        if args.device != 'mock':
-            ap.error('--temperature-sop-candidate is for --device mock only (not reviewed for the physical bench)')
+        if args.device != 'mock' and not args.confirm_temperature_sop_unvalidated:
+            ap.error('--temperature-sop-candidate on the physical bench needs --confirm-temperature-sop-unvalidated '
+                     '(unvalidated model in control; ESP32 RTD input)')
         if not args.propulsion_feedback:
             ap.error('--temperature-sop-candidate needs --propulsion-feedback')
-        if args.mock_temperature_C is None:
+        if args.device == 'mock' and args.mock_temperature_C is None:
             ap.error('--temperature-sop-candidate needs --mock-temperature-C (no temperature is assumed)')
-    elif args.candidate_cell_resistance_ohm is not None:
-        ap.error('--candidate-cell-resistance-ohm goes with --temperature-sop-candidate')
+    elif args.confirm_temperature_sop_unvalidated:
+        ap.error('--confirm-temperature-sop-unvalidated goes with --temperature-sop-candidate')
+    if args.temperature_sop_shadow:
+        if args.temperature_sop_candidate:
+            ap.error('--temperature-sop-shadow and --temperature-sop-candidate are exclusive (shadow = logged only)')
+        if not args.propulsion_feedback:
+            ap.error('--temperature-sop-shadow needs --propulsion-feedback')
+    if args.candidate_cell_resistance_ohm is not None and not (args.temperature_sop_candidate or
+                                                               args.temperature_sop_shadow):
+        ap.error('--candidate-cell-resistance-ohm goes with --temperature-sop-candidate or --temperature-sop-shadow')
     if args.mock_temperature_C is not None and args.device != 'mock':
         ap.error('--mock-temperature-C is for --device mock only')
     if args.charge_sop:
@@ -1159,6 +1183,58 @@ def esp32_session(port, output_dir, link_factory=None, log=lambda msg: print('ES
     return esp32_monitor.Session(esp_args, log=log, until_stopped=True, **kwargs)
 
 
+def esp32_sample_source(session, cell_positive):
+    """Physical bench sample source: the newest unseen ESP32 DATA row as a Sample (None when nothing new).
+
+    The row carries the RTD reading (temp_C, rtd_fault) next to the currents and voltage; the temperature SOP reads
+    it from the controller's last sample, the SOC observer integrates the current of the same sample."""
+    last_t = [None]
+
+    def next_sample():
+        with session.lock:
+            row = session.state.latest()
+        if row is None or row['t_ms'] == last_t[0]:
+            return None
+        last_t[0] = row['t_ms']
+        return Sample.from_row(row, cell_positive)
+    return next_sample
+
+
+def temperature_sop_setup(args, params):
+    """(model, mode, source label) of the optional temperature SOP; (None, 'active', None) when it is off.
+
+    --temperature-sop-candidate: 'active' (Mock: injected temperature; hardware: ESP32 RTD, only with
+    --confirm-temperature-sop-unvalidated, enforced by parse_args). --temperature-sop-shadow: 'shadow' (logged only).
+    """
+    temperature_model, temperature_mode, temperature_label = None, 'active', None
+    if args.temperature_sop_candidate or args.temperature_sop_shadow:
+        import temperature_sop
+        try:
+            temperature_model = temperature_sop.TemperatureCandidate.load(
+                params.soc_budget_horizon_s, cell_resistance_ohm=args.candidate_cell_resistance_ohm)
+            temperature_model.resistance(25.0, params.r0_ohm)
+        except temperature_sop.CandidateConfigError as exc:
+            raise SystemExit(f'ERROR: {exc}\nNothing was started.')
+        temperature_mode = 'active' if args.temperature_sop_candidate else 'shadow'
+        temperature_label = (temperature_sop.SOURCE_RTD if args.device == 'hardware' else
+                             temperature_sop.SOURCE_MOCK)
+        args.temperature_candidate_info = dict(temperature_model.describe(), mode=temperature_mode,
+                                               source=temperature_label,
+                                               applied_to_propulsion=temperature_mode == 'active')
+        print(f"TEMPERATURE SOP {temperature_mode.upper()}: {temperature_sop.LABEL.replace(chr(0x2014), '-')}"
+              f"{' - IN CONTROL' if temperature_mode == 'active' else ' - LOGGED ONLY, propulsion unchanged'}. "
+              f'Assumed cell share '
+              f'{1000 * temperature_model.cell_resistance_25C_ohm:g} mOhm of R0 {1000 * params.r0_ohm:g} mOhm; '
+              f'k(T) {dict(zip(temperature_model.points_C, (round(k, 3) for k in temperature_model.k_points)))}; '
+              f'R(T) data {temperature_model.range_C[0]:g}-{temperature_model.range_C[1]:g} C; '
+              f'current derating: full {temperature_model.cold_full_current_C:g}-'
+              f'{temperature_model.hot_full_current_C:g} C, 0 at {temperature_model.operating_range_C[0]:g} / '
+              f'{temperature_model.operating_range_C[1]:g} C; '
+              f'input: {temperature_label}'
+              + (f' {args.mock_temperature_C:g} C.' if args.mock_temperature_C is not None else '.'))
+    return temperature_model, temperature_mode, temperature_label
+
+
 def run(args):
     import ocv_check                       # standard library only; the OCV curve is loaded only when needed
     start_wall = dt.datetime.now()
@@ -1252,15 +1328,7 @@ def run(args):
         else:
             print(f'ESP32 streaming on {args.esp32_port} ({got} lines in the first seconds).')
         load = Bk8500Load(args.eload_port, args.limits.eload_max_A, baud=args.eload_baud)
-        last_t = [None]
-
-        def next_sample():
-            with session.lock:
-                row = session.state.latest()
-            if row is None or row['t_ms'] == last_t[0]:
-                return None
-            last_t[0] = row['t_ms']
-            return Sample.from_row(row, args.cell_positive)
+        next_sample = esp32_sample_source(session, args.cell_positive)
 
     ctrl = BenchController(load, args.limits)
     if firmware_check is not None:
@@ -1288,25 +1356,12 @@ def run(args):
         observer = bf.MeasuredSocObserver(params.capacity_Ah, initial,
                                           stale_s=max(0.5, args.limits.esp32_stale_s),
                                           on_event=lambda name, **fields: ctrl._event(name, **fields))
-        temperature_model = None
-        if args.temperature_sop_candidate:
-            import temperature_sop
-            try:
-                temperature_model = temperature_sop.TemperatureCandidate.load(
-                    params.soc_budget_horizon_s, cell_resistance_ohm=args.candidate_cell_resistance_ohm)
-                temperature_model.resistance(25.0, params.r0_ohm)
-            except temperature_sop.CandidateConfigError as exc:
-                raise SystemExit(f'ERROR: {exc}\nNothing was started.')
-            args.temperature_candidate_info = temperature_model.describe()
-            print(f"TEMPERATURE SOP: {temperature_sop.LABEL.replace(chr(0x2014), '-')} (mock only). "
-                  f'Assumed cell share '
-                  f'{1000 * temperature_model.cell_resistance_25C_ohm:g} mOhm of R0 {1000 * params.r0_ohm:g} mOhm; '
-                  f'k(T) {dict(zip(temperature_model.points_C, (round(k, 3) for k in temperature_model.k_points)))}; '
-                  f'supported {temperature_model.range_C[0]:g}-{temperature_model.range_C[1]:g} C; '
-                  f'injected {args.mock_temperature_C:g} C.')
+        temperature_model, temperature_mode, temperature_label = temperature_sop_setup(args, params)
         policy = bf.MeasuredRintPolicy(params, observer, args.demand_gain, lambda: ctrl.state,
                                        temperature_model=temperature_model,
                                        temperature_source=(lambda: ctrl.last_sample) if temperature_model else None,
+                                       temperature_mode=temperature_mode,
+                                       temperature_source_label=temperature_label,
                                        charge_parameters=charge_params, current_basis=args.sop_current_basis,
                                        voltage_guard={'margin_V': 0.05} if args.sop_voltage_guard else None,
                                        measurement_source=lambda: ctrl.last_sample)
