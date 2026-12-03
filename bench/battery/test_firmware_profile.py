@@ -233,11 +233,14 @@ FEEDBACK = ['--demand', 'torcs', '--power-ratio', '0.65', '--charge-power-ratio'
 
 
 class HardwareGateTests(unittest.TestCase):
-    def test_10a_hardware_is_disabled(self):
-        self.assertFalse(b.TEN_AMP_HARDWARE_ENABLED)
-        for extra in ([], ['--confirm-10A-hardware']):
-            with self.subTest(extra=extra), self.assertRaises(SystemExit):
-                b.parse_args(HW + TEN + extra)
+    def test_10a_hardware_switch(self):
+        self.assertTrue(b.TEN_AMP_HARDWARE_ENABLED)                       # enabled 2026-12-02 (TA approval)
+        with self.assertRaises(SystemExit):
+            b.parse_args(HW + TEN)                                         # still needs --confirm-10A-hardware
+        with mock.patch.object(b, 'TEN_AMP_HARDWARE_ENABLED', False):     # the switch still blocks when off
+            for extra in ([], ['--confirm-10A-hardware']):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    b.parse_args(HW + TEN + extra)
 
     def test_enabled_path_needs_the_operator_confirmation(self):
         with mock.patch.object(b, 'TEN_AMP_HARDWARE_ENABLED', True):
@@ -338,10 +341,13 @@ class SixAmpHardwareGateTests(unittest.TestCase):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 b.parse_args(argv)
 
-    def test_10a_stays_blocked(self):
-        self.assertFalse(b.TEN_AMP_HARDWARE_ENABLED)
+    def test_10a_hardware_needs_confirmation_and_handshake(self):
         with self.assertRaises(SystemExit):
-            b.parse_args(HW + TEN + FEEDBACK + ['--confirm-10A-hardware'])
+            b.parse_args(HW + TEN + FEEDBACK)
+        args = b.parse_args(HW + TEN + FEEDBACK + ['--confirm-10A-hardware'])
+        self.assertEqual((args.limits.profile, args.limits.discharge_max_A, args.limits.eload_max_A,
+                          args.limits.charge_max_A, args.limits.v_min), ('10A', 10, 12, 1, 3.0))
+        self.assertIn('10A', b.FIRMWARE_HANDSHAKE_PROFILES)
 
 
 if __name__ == '__main__':

@@ -62,15 +62,12 @@ ABS_V_MAX = 4.2
 ABS_PSU_MAX_A = 1.1
 
 # Current profiles: absolute ceilings per profile (--current-profile). '5A' is the approved bench envelope.
-# '10A' is a development profile: MOCK ONLY until the electrical team confirms the 10 A protection
-# (fuse, wiring, connectors, PCB shunt/traces, BK8500 low-voltage CC, independent disconnect, firmware
-# PROFILE 10A). It raises only the discharge path (cell 10 A, e-load 12 A = PSU 1 A + 10 A + margin); the
-# PSU (1 A) and the charge ceiling (1 A) are unchanged, so regeneration current is not increased.
-# 10A on the physical bench: the software path (operator confirmation, ESP32 PROFILE 10A handshake that must
-# succeed before ARM, 10A SOP options) is implemented, but stays DISABLED until the lab session has verified
-# the fuse rating, the firmware PROFILE 10A reply on the real board and the hardware checks. Enabling it is a
-# deliberate one-line change after that verification.
-TEN_AMP_HARDWARE_ENABLED = False
+# '10A' raises only the discharge path (cell 10 A, e-load 12 A = PSU 1 A + 10 A + margin); the PSU (1 A) and
+# the charge ceiling (1 A) are unchanged, so regeneration current is not increased.
+# 10A on the physical bench: ENABLED (2026-12-02) after the team reported TA approval and a fuse / wiring path
+# rated above 20 A. Each run still needs --confirm-10A-hardware (operator) and the ESP32 PROFILE 10A handshake
+# (bench firmware with selectable profiles) before ARM. Set to False to block 10A hardware runs again.
+TEN_AMP_HARDWARE_ENABLED = True
 # 6A on the physical bench: allowed with --confirm-6A-hardware (operator: fuse, wiring, connectors and the PCB
 # current path rated for 7.5 A) and only after the ESP32 confirms PROFILE 6A (bench firmware v2,
 # APS380FW_bench_v2.ino) before ARM. PSU (1 A) and charge (1 A) ceilings are those of the 5A profile.
@@ -638,7 +635,7 @@ def bench_config(args, feedback_info=None):
         'power_ratio': getattr(args, 'power_ratio', None),
         'scaling': getattr(args, 'scaling_summary', None),
         'charge_power_ratio': getattr(args, 'charge_power_ratio', None),
-        # Absolute current ceilings (battery_bench.CURRENT_PROFILES); 10A is a mock-only development profile.
+        # Absolute current ceilings (battery_bench.CURRENT_PROFILES); 6A/10A hardware need confirmation + handshake.
         'current_profile': getattr(getattr(args, 'limits', None), 'profile', '5A'),
         'mock_cell_model': getattr(args, 'mock_cell_info', None),
         # The measured cell SOC is the TORCS vehicle battery state (APS380_CELL_SOC=1).
@@ -918,7 +915,8 @@ def parse_args(argv=None):
     ap.add_argument('--current-profile', choices=tuple(CURRENT_PROFILES), default='5A',
                     help="Absolute current ceilings: 5A (approved bench envelope, default), 6A (cell 6.5 A, e-load "
                          "7.5 A; hardware with --confirm-6A-hardware and bench firmware v2) or 10A (development: "
-                         "cell 10 A, e-load 12 A; MOCK ONLY until the 10 A protection is confirmed). Stage limits "
+                         "cell 10 A, e-load 12 A; hardware with --confirm-10A-hardware and the PROFILE 10A "
+                         "handshake). Stage limits "
                          "(--discharge-max-A etc.) are still given explicitly and must lie within the profile")
     ap.add_argument('--mock-cell-model', choices=('fixed', 'ocv-rc'), default='fixed',
                     help='MOCK ONLY: fixed = 3.6 V + 0.1 ohm (original mock); ocv-rc = candidate OCV(SOC) + R0 + RC '
